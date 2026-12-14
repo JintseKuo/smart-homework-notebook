@@ -63,9 +63,9 @@ class MainActivity : Activity() {
   private inner class InkView : View(this@MainActivity) {
     var showInk = true
     var eraser = false
-    private val strokes = mutableListOf<Stroke>()
-    private val undone = mutableListOf<Stroke>()
+    private val history = StrokeHistory<Stroke>()
     private var active: Stroke? = null
+    private var erasingGesture = false
     private var bitmap: Bitmap? = null
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLUE; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
     private val imageRect = RectF()
@@ -82,7 +82,7 @@ class MainActivity : Activity() {
       } else { imageRect.set(0f,0f,width.toFloat(),height.toFloat()); scale=1f }
       if(!showInk) return
       canvas.save(); canvas.clipRect(imageRect)
-      strokes.forEach { drawStroke(canvas,it) }
+      history.strokes.forEach { drawStroke(canvas,it) }
       active?.let { drawStroke(canvas,it) }
       canvas.restore()
     }
@@ -102,12 +102,13 @@ class MainActivity : Activity() {
       when(event.actionMasked) {
         MotionEvent.ACTION_DOWN -> {
           if(!imageRect.contains(event.x,event.y)) return false
-          if(eraser) { erase(mapped(event)); return true }
+          erasingGesture = eraser
+          if(erasingGesture) { history.beginErase(); erase(mapped(event)); return true }
           active=Stroke(); addPoint(event); invalidate(); return true
         }
-        MotionEvent.ACTION_MOVE -> { if(eraser) erase(mapped(event)) else addPoint(event); invalidate(); return true }
-        MotionEvent.ACTION_UP -> { if(!eraser) { addPoint(event); active?.let { strokes.add(it); undone.clear() }; active=null; save() }; invalidate(); return true }
-        MotionEvent.ACTION_CANCEL -> { active=null; invalidate(); return true }
+        MotionEvent.ACTION_MOVE -> { if(erasingGesture) erase(mapped(event)) else addPoint(event); invalidate(); return true }
+        MotionEvent.ACTION_UP -> { if(erasingGesture) { history.endErase(); erasingGesture=false } else { addPoint(event); active?.let { history.draw(it) }; active=null; save() }; invalidate(); return true }
+        MotionEvent.ACTION_CANCEL -> { if(erasingGesture) { history.endErase(); erasingGesture=false }; active=null; invalidate(); return true }
       }
       return true
     }
@@ -116,23 +117,24 @@ class MainActivity : Activity() {
     }
     private fun erase(p: PointF) {
       // V0.1 eraser removes entire intersecting strokes, not individual stroke segments.
-      val hit = strokes.indexOfLast { s -> s.points.any { q -> (q.x-p.x)*(q.x-p.x)+(q.y-p.y)*(q.y-p.y)<400f } }
-      if(hit>=0) { undone.clear(); strokes.removeAt(hit); save(); invalidate() }
+      val hit = history.strokes.indexOfLast { s -> s.points.any { q -> (q.x-p.x)*(q.x-p.x)+(q.y-p.y)*(q.y-p.y)<400f } }
+      if(hit>=0) { history.eraseAt(hit); save(); invalidate() }
     }
-    fun undo() { if(strokes.isNotEmpty()) { undone.add(strokes.removeAt(strokes.lastIndex)); save(); invalidate() } }
-    fun redo() { if(undone.isNotEmpty()) { strokes.add(undone.removeAt(undone.lastIndex)); save(); invalidate() } }
-    fun clearAll() { strokes.clear(); undone.clear(); active=null; save() }
+    fun undo() { if(history.undo()) { save(); invalidate() } }
+    fun redo() { if(history.redo()) { save(); invalidate() } }
+    fun clearAll() { history.replace(emptyList()); active=null; save() }
     fun save() {
       val arr=JSONArray()
-      strokes.forEach { s -> val points=JSONArray(); s.points.forEachIndexed { i,p -> points.put(JSONArray().put(p.x.toDouble()).put(p.y.toDouble()).put(s.widths[i].toDouble())) }; arr.put(points) }
+      history.strokes.forEach { s -> val points=JSONArray(); s.points.forEachIndexed { i,p -> points.put(JSONArray().put(p.x.toDouble()).put(p.y.toDouble()).put(s.widths[i].toDouble())) }; arr.put(points) }
       inkFile.writeText(arr.toString())
     }
     fun load() {
       bitmap?.recycle(); bitmap = if(imageFile.exists()) BitmapFactory.decodeFile(imageFile.path) else null
-      strokes.clear(); undone.clear()
+      val strokes = mutableListOf<Stroke>()
       try {
         if(inkFile.exists()) { val arr=JSONArray(inkFile.readText()); for(i in 0 until arr.length()) { val pts=arr.getJSONArray(i); val s=Stroke(); for(j in 0 until pts.length()) { val a=pts.getJSONArray(j); s.points.add(PointF(a.getDouble(0).toFloat(),a.getDouble(1).toFloat())); s.widths.add(a.getDouble(2).toFloat()) }; strokes.add(s) } }
       } catch(e: Exception) { Toast.makeText(this@MainActivity,"Ink load failed",Toast.LENGTH_SHORT).show() }
+      history.replace(strokes)
       invalidate()
     }
   }
