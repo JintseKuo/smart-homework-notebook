@@ -1,0 +1,46 @@
+name: Android CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      # This repo has no Gradle wrapper yet, so CI provides Gradle
+      # directly (same 8.9 as KidsApp-Android's wrapper).
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug and internal APKs
+        run: gradle assembleDebug assembleInternal --no-daemon --stacktrace
+
+      - name: Run unit tests
+        run: gradle testDebugUnitTest --no-daemon
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Upload internal APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-internal
+          path: app/build/outputs/apk/internal/*.apk
