@@ -27,20 +27,5 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build debug and internal APKs
-        run: gradle assembleDebug assembleInternal --no-daemon --stacktrace
-
       - name: Run unit tests
         run: gradle testDebugUnitTest --no-daemon
-
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/*.apk
-
-      - name: Upload internal APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-internal
-          path: app/build/outputs/apk/internal/*.apk
