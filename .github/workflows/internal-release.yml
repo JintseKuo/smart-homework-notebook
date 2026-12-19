@@ -1,0 +1,250 @@
+name: Internal Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: Release notes
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: internal-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check branch
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "Release must run on main." >&2
+            exit 1
+          fi
+
+      - name: Check out code
+        uses: actions/checkout@v5
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Install Firebase CLI
+        run: npm install --global firebase-tools@15.38.1
+
+      - name: Set up Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Restore credentials
+        shell: bash
+        env:
+          CLOUDSDK_CONFIG: ${{ runner.temp }}/smart-homework-gcloud
+          SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$SERVICE_ACCOUNT"
+          test -n "$KEYSTORE_BASE64"
+          umask 077
+          printf '%s' "$SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-key.json"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/internal.jks"
+          test -s "$RUNNER_TEMP/internal.jks"
+          gcloud auth activate-service-account --key-file="$RUNNER_TEMP/firebase-key.json" --quiet
+
+      - name: Choose and check version
+        shell: bash
+        env:
+          CLOUDSDK_CONFIG: ${{ runner.temp }}/smart-homework-gcloud
+          FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$FIREBASE_APP_ID" =~ ^1:([0-9]+):android:[0-9a-fA-F]+$ ]]; then
+            echo "Invalid Firebase Android App ID." >&2
+            exit 1
+          fi
+          project_number="${BASH_REMATCH[1]}"
+          version="$(date -u +%s)"
+          if (( version <= 0 || version > 2100000000 )); then
+            echo "Generated version is outside the supported range." >&2
+            exit 1
+          fi
+          today="$(TZ=Asia/Taipei date +%Y.%m.%d)"
+          max_n=0
+          token="$(gcloud auth print-access-token)"
+          page=""
+          while :; do
+            response="$(curl --fail --silent --show-error --get \
+              -H "Authorization: Bearer $token" \
+              --data-urlencode "pageSize=100" \
+              --data-urlencode "pageToken=$page" \
+              "https://firebaseappdistribution.googleapis.com/v1/projects/$project_number/apps/$FIREBASE_APP_ID/releases")"
+            jq -e 'all(.releases[]?; (.buildVersion | (type == "string" and test("^[0-9]{1,10}$"))))' \
+              <<< "$response" > /dev/null
+            while IFS= read -r previous; do
+              [[ -z "$previous" ]] && continue
+              if (( 10#$previous >= version )); then
+                echo "Generated version is not newer than a Firebase release." >&2
+                exit 1
+              fi
+            done < <(jq -r '.releases[]?.buildVersion' <<< "$response")
+            while IFS= read -r previous_name; do
+              [[ -z "$previous_name" ]] && continue
+              if [[ "$previous_name" =~ ^$today\.([0-9]+)$ ]]; then
+                n="${BASH_REMATCH[1]}"
+                if (( 10#$n > max_n )); then max_n=$((10#$n)); fi
+              fi
+            done < <(jq -r '.releases[]?.displayVersion // empty' <<< "$response")
+            page="$(jq -r '.nextPageToken // ""' <<< "$response")"
+            [[ -z "$page" ]] && break
+          done
+          version_name="$today.$((max_n + 1))"
+          echo "INTERNAL_VERSION_CODE=$version" >> "$GITHUB_ENV"
+          echo "INTERNAL_VERSION_NAME=$version_name" >> "$GITHUB_ENV"
+          echo "Generated versionCode: $version"
+          echo "Generated versionName: $version_name"
+
+      - name: Build unsigned Internal APK
+        shell: bash
+        run: gradle :app:assembleInternal --no-daemon
+
+      - name: Sign and verify APK
+        shell: bash
+        env:
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          test -n "$KEY_ALIAS"
+          test -n "$KEYSTORE_PASSWORD"
+          test -n "$KEY_PASSWORD"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          unsigned="app/build/outputs/apk/internal/app-internal-unsigned.apk"
+          aligned="$RUNNER_TEMP/internal-aligned.apk"
+          signed="$RUNNER_TEMP/internal-signed.apk"
+          test -f "$unsigned"
+          "$tools/zipalign" -f -p 4 "$unsigned" "$aligned"
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/internal.jks" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out "$signed" "$aligned"
+          "$tools/apksigner" verify --verbose --print-certs "$signed" > "$RUNNER_TEMP/signature.txt"
+          expected="$(printf '%s' "$EXPECTED_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/signature.txt" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
+            echo "APK signing certificate does not match the expected fingerprint." >&2
+            exit 1
+          fi
+          "$tools/aapt" dump badging "$signed" > "$RUNNER_TEMP/badging.txt"
+          if ! grep -Fq "package: name='com.jintse.smarthomework' versionCode='$INTERNAL_VERSION_CODE' " "$RUNNER_TEMP/badging.txt"; then
+            echo "APK package or version does not match." >&2
+            exit 1
+          fi
+          if grep -q '^application-debuggable' "$RUNNER_TEMP/badging.txt"; then
+            echo "APK is debuggable." >&2
+            exit 1
+          fi
+
+      - name: Upload to Firebase
+        shell: bash
+        env:
+          FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/firebase-key.json
+        run: |
+          set -euo pipefail
+          firebase appdistribution:distribute "$RUNNER_TEMP/internal-signed.apk" \
+            --app "$FIREBASE_APP_ID" \
+            --groups "family-tablets" \
+            --release-notes "$RELEASE_NOTES" 2>&1 | sed -E 's#https?://[^[:space:]]+#[URL redacted]#g'
+
+      - name: Keep only the latest 10 Firebase releases
+        shell: bash
+        env:
+          CLOUDSDK_CONFIG: ${{ runner.temp }}/smart-homework-gcloud
+          FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/firebase-key.json
+        run: |
+          set -euo pipefail
+          if [[ ! "$FIREBASE_APP_ID" =~ ^1:([0-9]+):android:[0-9a-fA-F]+$ ]]; then
+            echo "Invalid Firebase Android App ID." >&2
+            exit 1
+          fi
+          project_number="${BASH_REMATCH[1]}"
+          parent="projects/$project_number/apps/$FIREBASE_APP_ID"
+          token="$(gcloud auth print-access-token)"
+          page=""
+          releases=""
+          while :; do
+            response="$(curl --fail --silent --show-error --get \
+              -H "Authorization: Bearer $token" \
+              --data-urlencode "pageSize=100" \
+              --data-urlencode "pageToken=$page" \
+              "https://firebaseappdistribution.googleapis.com/v1/$parent/releases")"
+            jq -e --arg prefix "$parent/releases/" \
+              'all(.releases[]?;
+                (.buildVersion | (type == "string" and test("^[0-9]{1,10}$"))) and
+                (.name | (type == "string" and startswith($prefix))))' \
+              <<< "$response" > /dev/null
+            releases+="$(jq -r '.releases[]? | "\(.buildVersion)\t\(.name)"' <<< "$response")"$'\n'
+            page="$(jq -r '.nextPageToken // ""' <<< "$response")"
+            [[ -z "$page" ]] && break
+          done
+          count="$(printf '%s' "$releases" | grep -c . || true)"
+          if (( count <= 10 )); then
+            echo "Keeping all $count releases."
+            exit 0
+          fi
+          mapfile -t old_releases < <(
+            printf '%s' "$releases" |
+              sort -t $'\t' -k1,1nr -k2,2 |
+              tail -n +11 |
+              cut -f2-
+          )
+          for (( start = 0; start < ${#old_releases[@]}; start += 100 )); do
+            batch=("${old_releases[@]:start:100}")
+            body="$(printf '%s\n' "${batch[@]}" |
+              jq -Rsc '{names: (split("\n") | map(select(length > 0)))}')"
+            echo "Deleting ${#batch[@]} old releases."
+            curl --fail --silent --show-error -X POST \
+              -H "Authorization: Bearer $token" \
+              -H "Content-Type: application/json" \
+              --data-binary "$body" \
+              "https://firebaseappdistribution.googleapis.com/v1/$parent/releases:batchDelete"
+          done
+          echo "Kept the latest 10 releases."
+      - name: Clean up temporary files
+        if: always()
+        shell: bash
+        run: |
+          rm -f -- "$RUNNER_TEMP/firebase-key.json" "$RUNNER_TEMP/internal.jks" \
+            "$RUNNER_TEMP/internal-aligned.apk" "$RUNNER_TEMP/internal-signed.apk" \
+            "$RUNNER_TEMP/signature.txt" "$RUNNER_TEMP/badging.txt"
+          rm -rf -- "$RUNNER_TEMP/smart-homework-gcloud"
