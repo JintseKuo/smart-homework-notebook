@@ -171,6 +171,12 @@ fun ReaderWriterScreen(
                     view.onStrokesChanged = { updated ->
                         commitStrokes(updated, pushUndo = true)
                     }
+                    view.onPageSwipe = { delta ->
+                        val next = (safeIndex + delta).coerceIn(0, (book.pages.size - 1).coerceAtLeast(0))
+                        if (next != safeIndex) {
+                            currentPageIndex = next
+                        }
+                    }
                 },
             )
         }

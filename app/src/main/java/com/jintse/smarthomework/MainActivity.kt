@@ -127,8 +127,14 @@ class MainActivity : ComponentActivity() {
                         )
                         runDriveSync()
                     }.onFailure { e ->
+                        val apiEx = e as? com.google.android.gms.common.api.ApiException
+                        val detail = when (apiEx?.statusCode) {
+                            10 -> "尚未設定 OAuth 用戶端 ID 或簽章 SHA-1 不符（錯誤碼 10），請於 Google Cloud Console 設定 Android OAuth 2.0（套件 com.smart.homeworknotebook）"
+                            12501 -> "已取消 Google 登入"
+                            else -> e.localizedMessage ?: "請確認 OAuth 設定"
+                        }
                         driveState = driveState.copy(
-                            statusMessage = "Google 登入未完成：${e.localizedMessage ?: "請確認 OAuth 設定"}",
+                            statusMessage = "Google 登入未完成：$detail",
                         )
                     }
                 }

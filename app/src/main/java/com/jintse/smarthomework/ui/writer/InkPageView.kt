@@ -50,6 +50,7 @@ class InkPageView(context: Context) : View(context) {
     var stylusOnlyMode: Boolean = true
 
     var onStrokesChanged: ((List<InkStroke>) -> Unit)? = null
+    var onPageSwipe: ((delta: Int) -> Unit)? = null
 
     private var zoomScale = 1f
     private var panX = 0f
@@ -129,6 +130,26 @@ class InkPageView(context: Context) : View(context) {
                 }
                 invalidate()
                 return true
+            }
+
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float,
+            ): Boolean {
+                if (!readOnlyMode || zoomScale > 1.05f || e1 == null) return false
+                val dx = e2.x - e1.x
+                val dy = e2.y - e1.y
+                val minDistPx = 90f * resources.displayMetrics.density
+                if (kotlin.math.abs(dx) > minDistPx &&
+                    kotlin.math.abs(dx) > kotlin.math.abs(dy) * 2f &&
+                    kotlin.math.abs(velocityX) > 400f
+                ) {
+                    onPageSwipe?.invoke(if (dx < 0) 1 else -1)
+                    return true
+                }
+                return false
             }
         },
     )
