@@ -8,9 +8,9 @@ on:
         required: true
         type: string
       tester_groups:
-        description: Optional tester group alias (leave empty if no group created yet)
+        description: Firebase App Distribution tester group alias
         required: false
-        default: ""
+        default: "tester-group"
         type: string
 
 permissions:
