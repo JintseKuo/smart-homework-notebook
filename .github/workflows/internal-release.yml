@@ -7,6 +7,11 @@ on:
         description: Release notes
         required: true
         type: string
+      tester_groups:
+        description: Optional tester group alias (leave empty if no group created yet)
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -179,13 +184,19 @@ jobs:
         env:
           FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
+          TESTER_GROUPS: ${{ inputs.tester_groups || vars.FIREBASE_TESTER_GROUPS }}
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/firebase-key.json
         run: |
           set -euo pipefail
-          firebase appdistribution:distribute "$RUNNER_TEMP/internal-signed.apk" \
-            --app "$FIREBASE_APP_ID" \
-            --groups "family-tablets" \
-            --release-notes "$RELEASE_NOTES" 2>&1 | sed -E 's#https?://[^[:space:]]+#[URL redacted]#g'
+          args=(
+            appdistribution:distribute "$RUNNER_TEMP/internal-signed.apk"
+            --app "$FIREBASE_APP_ID"
+            --release-notes "$RELEASE_NOTES"
+          )
+          if [[ -n "$TESTER_GROUPS" ]]; then
+            args+=(--groups "$TESTER_GROUPS")
+          fi
+          firebase "${args[@]}" 2>&1 | sed -E 's#https?://[^[:space:]]+#[URL redacted]#g'
 
       - name: Keep only the latest 10 Firebase releases
         shell: bash
