@@ -48,6 +48,13 @@ class GoogleDriveSyncManager(
     }
 
     private val client = OkHttpClient()
+
+    /** Stroke timestamp per page as of the last successful sync on this device. */
+    private val synced = context.getSharedPreferences("sync_state", Context.MODE_PRIVATE)
+
+    private fun markSynced(bookId: String, pageId: String, time: Long) {
+        synced.edit().putLong("$bookId/$pageId", time).apply()
+    }
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -111,10 +118,16 @@ class GoogleDriveSyncManager(
                 // New local book -> upload entire book
                 val folderId = findOrCreateFolder(token, bookId, rootFolderId) ?: continue
                 uploadBook(token, folderId, localBook)
+                localBook.pages.forEach {
+                    markSynced(bookId, it.id, repository.loadPageStrokes(bookId, it).updatedAt)
+                }
                 uploadedCount++
             } else if (localBook == null && remoteFolder != null) {
                 // New remote book -> download entire book
                 if (downloadBook(token, bookId, remoteFolder.id)) {
+                    repository.getBook(bookId)?.pages?.forEach {
+                        markSynced(bookId, it.id, repository.loadPageStrokes(bookId, it).updatedAt)
+                    }
                     downloadedCount++
                 }
             } else if (localBook != null && remoteFolder != null) {
@@ -203,6 +216,9 @@ class GoogleDriveSyncManager(
             localBook.title
         }
 
+        val newer = if (remoteBook != null && remoteBook.updatedAt > localBook.updatedAt) remoteBook else localBook
+        val copies = mutableMapOf<String, com.jintse.smarthomework.model.BookPage>()
+
         val localPagesMap = localBook.pages.associateBy { it.id }
         val remotePagesMap = remoteBook?.pages?.associateBy { it.id }.orEmpty()
         val allPageIds = (localPagesMap.keys + remotePagesMap.keys).toList()
@@ -236,16 +252,55 @@ class GoogleDriveSyncManager(
                 }
             }
 
-            if (remoteStrokes != null && remoteStrokes.updatedAt > localStrokes.updatedAt) {
+            // Download failed: leave both sides untouched and retry next time.
+            if (remoteStrokeEntry != null && remoteStrokes == null) return@mapIndexedNotNull basePage
+
+            val key = "${localBook.id}/${basePage.id}"
+            val base = if (synced.contains(key)) synced.getLong(key, 0L) else null
+            val conflict = remoteStrokes != null &&
+                isConflict(base, localStrokes, remoteStrokes)
+
+            if (conflict && remoteStrokes != null) {
+                // Keep both: local stays on this page, the cloud version becomes a new page.
+                val newId = java.util.UUID.randomUUID().toString()
+                val copy = basePage.copy(
+                    id = newId,
+                    imageFileName = "$newId.jpg",
+                    strokesFileName = "$newId.json",
+                    updatedAt = remoteStrokes.updatedAt,
+                    conflict = true,
+                )
+                val copyImg = repository.getPageImageFile(localBook.id, copy)
+                localImg.copyTo(copyImg, overwrite = true)
+                val copyStrokes = repository.getPageStrokesFile(localBook.id, copy)
+                copyStrokes.parentFile?.mkdirs()
+                copyStrokes.writeText(json.encodeToString(remoteStrokes.copy(pageId = newId)))
+                uploadOrUpdateFile(token, folderId, copy.imageFileName, "image/jpeg", copyImg, null)
+                if (uploadOrUpdateFile(token, folderId, "$newId.strokes.json", "application/json", copyStrokes, null)) {
+                    markSynced(localBook.id, newId, remoteStrokes.updatedAt)
+                }
+                copies[basePage.id] = copy
+                didDownload = true
+            }
+
+            val takeRemote = !conflict && remoteStrokes != null &&
+                remoteStrokes.updatedAt != localStrokes.updatedAt &&
+                (localStrokes.updatedAt == base ||
+                    (remoteStrokes.updatedAt != base && remoteStrokes.updatedAt > localStrokes.updatedAt))
+
+            if (takeRemote && remoteStrokes != null) {
                 repository.getPageStrokesFile(localBook.id, basePage).apply {
                     parentFile?.mkdirs()
                     writeText(json.encodeToString(remoteStrokes))
                 }
+                markSynced(localBook.id, basePage.id, remoteStrokes.updatedAt)
                 didDownload = true
                 basePage.copy(updatedAt = remoteStrokes.updatedAt)
-            } else if (localStrokes.updatedAt > (remoteStrokes?.updatedAt ?: -1L)) {
+            } else {
                 val strokesFile = repository.getPageStrokesFile(localBook.id, basePage)
-                if (strokesFile.exists()) {
+                if (remoteStrokes?.updatedAt == localStrokes.updatedAt) {
+                    markSynced(localBook.id, basePage.id, localStrokes.updatedAt)
+                } else if (strokesFile.exists() &&
                     uploadOrUpdateFile(
                         token,
                         folderId,
@@ -254,23 +309,27 @@ class GoogleDriveSyncManager(
                         strokesFile,
                         remoteStrokeEntry?.id,
                     )
+                ) {
+                    markSynced(localBook.id, basePage.id, localStrokes.updatedAt)
                     didUpload = true
                 }
                 basePage.copy(updatedAt = localStrokes.updatedAt)
-            } else {
-                basePage
             }
         }
+        val allPages = mergedPages
+            .flatMap { listOfNotNull(it, copies[it.id]) }
+            .mapIndexed { i, page -> page.copy(index = i) }
 
         val mergedBook = Book(
             id = localBook.id,
             title = mergedTitle,
             createdAt = minOf(localBook.createdAt, remoteBook?.createdAt ?: localBook.createdAt),
             updatedAt = maxOf(localBook.updatedAt, remoteBook?.updatedAt ?: localBook.updatedAt),
-            pages = mergedPages,
+            pages = allPages,
+            category = newer.category,
         )
         repository.saveBook(mergedBook)
-        if (didUpload || remoteBook == null || localBook.updatedAt > remoteBook.updatedAt) {
+        if (didUpload || copies.isNotEmpty() || remoteBook == null || localBook.updatedAt > remoteBook.updatedAt) {
             val metaFile = File(repository.getBookDir(localBook.id), "book.json")
             uploadOrUpdateFile(token, folderId, "book.json", "application/json", metaFile, remoteFiles["book.json"]?.id)
         }
@@ -336,14 +395,14 @@ class GoogleDriveSyncManager(
         mimeType: String,
         file: File,
         existingFileId: String?,
-    ) {
+    ): Boolean {
         if (existingFileId != null) {
             val req = Request.Builder()
                 .url("https://www.googleapis.com/upload/drive/v3/files/$existingFileId?uploadType=media")
                 .addHeader("Authorization", "Bearer $token")
                 .patch(file.asRequestBody(mimeType.toMediaType()))
                 .build()
-            client.newCall(req).execute().close()
+            return client.newCall(req).execute().use { it.isSuccessful }
         } else {
             val metadataJson = """{"name":"$fileName","parents":["$parentId"]}"""
             val multipart = MultipartBody.Builder()
@@ -356,7 +415,7 @@ class GoogleDriveSyncManager(
                 .addHeader("Authorization", "Bearer $token")
                 .post(multipart)
                 .build()
-            client.newCall(req).execute().close()
+            return client.newCall(req).execute().use { it.isSuccessful }
         }
     }
 
@@ -381,3 +440,10 @@ data class SyncResult(
     val downloaded: Int,
     val error: String?,
 )
+
+/** True when both devices changed the same page since the last sync. */
+internal fun isConflict(base: Long?, local: PageStrokes, remote: PageStrokes): Boolean {
+    if (local.strokes == remote.strokes) return false
+    if (base == null) return local.strokes.isNotEmpty() && remote.strokes.isNotEmpty()
+    return local.updatedAt != base && remote.updatedAt != base
+}

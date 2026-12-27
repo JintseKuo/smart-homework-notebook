@@ -132,27 +132,43 @@ class InkPageView(context: Context) : View(context) {
                 return true
             }
 
-            override fun onFling(
-                e1: MotionEvent?,
-                e2: MotionEvent,
-                velocityX: Float,
-                velocityY: Float,
-            ): Boolean {
-                if (!readOnlyMode || zoomScale > 1.05f || e1 == null) return false
-                val dx = e2.x - e1.x
-                val dy = e2.y - e1.y
-                val minDistPx = 90f * resources.displayMetrics.density
-                if (kotlin.math.abs(dx) > minDistPx &&
-                    kotlin.math.abs(dx) > kotlin.math.abs(dy) * 2f &&
-                    kotlin.math.abs(velocityX) > 400f
-                ) {
-                    onPageSwipe?.invoke(if (dx < 0) 1 else -1)
-                    return true
-                }
-                return false
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (!readOnlyMode || zoomScale > 1.05f) return false
+                if (e.x < width * 0.2f) onPageSwipe?.invoke(-1)
+                if (e.x > width * 0.8f) onPageSwipe?.invoke(1)
+                return true
             }
         },
     )
+
+    private var swipeX = 0f
+    private var swipeY = 0f
+    private var multiTouch = false
+    private var lastStylusTime = 0L
+
+    /** One quick horizontal stroke on an unzoomed page turns it. */
+    private fun trackSwipe(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                swipeX = event.x
+                swipeY = event.y
+                multiTouch = false
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> multiTouch = true
+            MotionEvent.ACTION_UP -> {
+                val dx = event.x - swipeX
+                val dy = event.y - swipeY
+                if (!multiTouch && zoomScale <= 1.05f &&
+                    event.eventTime - event.downTime < 700 &&
+                    event.downTime - lastStylusTime > 600 &&
+                    kotlin.math.abs(dx) > 48f * resources.displayMetrics.density &&
+                    kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f
+                ) {
+                    onPageSwipe?.invoke(if (dx < 0) 1 else -1)
+                }
+            }
+        }
+    }
 
     fun resetViewport() {
         zoomScale = 1f
@@ -263,10 +279,15 @@ class InkPageView(context: Context) : View(context) {
             scaleDetector.onTouchEvent(event)
             gestureDetector.onTouchEvent(event)
             handleFingerPan(event)
+            trackSwipe(event)
             return true
         }
 
+        if (isStylus) lastStylusTime = event.eventTime
+
         if (readOnlyMode) {
+            lastStylusTime = 0L
+            trackSwipe(event)
             // In read-only mode even stylus pans smoothly
             gestureDetector.onTouchEvent(event)
             handleFingerPan(event)

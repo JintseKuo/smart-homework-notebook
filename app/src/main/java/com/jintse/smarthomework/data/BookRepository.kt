@@ -161,6 +161,13 @@ class BookRepository(
         updated
     }
 
+    suspend fun setCategory(bookId: String, category: String): Book? = withContext(Dispatchers.IO) {
+        val existing = getBook(bookId) ?: return@withContext null
+        val updated = existing.copy(category = category.trim(), updatedAt = clock())
+        saveBook(updated)
+        updated
+    }
+
     suspend fun deleteBook(bookId: String) = withContext(Dispatchers.IO) {
         getBookDir(bookId).deleteRecursively()
     }
