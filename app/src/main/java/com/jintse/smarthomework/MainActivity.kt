@@ -1,6 +1,7 @@
 package com.jintse.smarthomework
 
 import android.app.Activity
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
@@ -13,6 +14,7 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -23,8 +25,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.core.content.IntentCompat
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.jintse.smarthomework.data.BookRepository
+import com.jintse.smarthomework.importer.DocumentImporter
 import com.jintse.smarthomework.model.Book
 import com.jintse.smarthomework.scanner.DocumentScannerHelper
 import com.jintse.smarthomework.sync.GoogleDriveSyncManager
@@ -38,12 +42,37 @@ import java.time.format.DateTimeFormatter
 
 class MainActivity : ComponentActivity() {
 
+    /** Files shared into the app (e.g. from Samsung Notes) waiting to be imported. */
+    private val sharedUris = mutableStateOf<List<Uri>>(emptyList())
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        readShareIntent(intent)
+    }
+
+    private fun readShareIntent(intent: Intent) {
+        val uris = when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(
+                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java),
+            )
+            Intent.ACTION_SEND_MULTIPLE ->
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    .orEmpty()
+            else -> emptyList()
+        }
+        // content:// only, so another app cannot point us at our own private files.
+        val safe = uris.filter { it.scheme == "content" }
+        if (safe.isNotEmpty()) sharedUris.value = safe
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
         val repository = BookRepository(File(filesDir, "books"))
         val driveSyncManager = GoogleDriveSyncManager(applicationContext, repository)
+        val importer = DocumentImporter(applicationContext)
+        if (savedInstanceState == null) readShareIntent(intent)
 
         setContent {
             MaterialTheme {
@@ -55,6 +84,11 @@ class MainActivity : ComponentActivity() {
                 var pendingNewBookUris by remember { mutableStateOf<List<Uri>?>(null) }
                 // Target book ID when adding pages to an existing book
                 var appendTargetBookId by remember { mutableStateOf<String?>(null) }
+
+                var importing by remember { mutableStateOf(false) }
+                var importTargetBookId by remember { mutableStateOf<String?>(null) }
+                var importWorkDir by remember { mutableStateOf<File?>(null) }
+                var importTitle by remember { mutableStateOf<String?>(null) }
 
                 var driveState by remember {
                     mutableStateOf(
@@ -91,6 +125,66 @@ class MainActivity : ComponentActivity() {
                     refreshBooks(keepActiveId = null)
                 }
 
+                fun toast(message: String) {
+                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                }
+
+                fun startImport(uris: List<Uri>, targetBookId: String?) {
+                    if (importing) {
+                        toast("上一個匯入還在處理中")
+                        return
+                    }
+                    importing = true
+                    scope.launch {
+                        val result = importer.import(uris)
+                        if (result.pages.isEmpty()) {
+                            result.workDir.deleteRecursively()
+                            toast("匯入失敗：請從 Samsung Notes 匯出 PDF 或圖片")
+                        } else {
+                            if (result.failedCount > 0) {
+                                toast("有 ${result.failedCount} 個檔案無法匯入")
+                            }
+                            val pageUris = result.pages.map { Uri.fromFile(it) }
+                            if (targetBookId != null) {
+                                repository.appendPagesFromStreams(
+                                    targetBookId,
+                                    pageUris.map { uri -> { contentResolver.openInputStream(uri) } },
+                                )
+                                result.workDir.deleteRecursively()
+                                refreshBooks()
+                                toast("已新增 ${pageUris.size} 頁")
+                            } else {
+                                importWorkDir?.deleteRecursively()
+                                importWorkDir = result.workDir
+                                importTitle = result.suggestedTitle
+                                pendingNewBookUris = pageUris
+                            }
+                        }
+                        importing = false
+                    }
+                }
+
+                val importLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenMultipleDocuments(),
+                ) { uris ->
+                    val target = importTargetBookId
+                    importTargetBookId = null
+                    if (uris.isNotEmpty()) startImport(uris, target)
+                }
+
+                fun launchImport(targetBookId: String?) {
+                    importTargetBookId = targetBookId
+                    importLauncher.launch(arrayOf("application/pdf", "image/*"))
+                }
+
+                val incoming = sharedUris.value
+                LaunchedEffect(incoming) {
+                    if (incoming.isNotEmpty()) {
+                        sharedUris.value = emptyList()
+                        startImport(incoming, null)
+                    }
+                }
+
                 val scannerLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.StartIntentSenderForResult(),
                 ) { result ->
@@ -108,6 +202,7 @@ class MainActivity : ComponentActivity() {
                                     refreshBooks(keepActiveId = targetId)
                                 }
                             } else {
+                                importTitle = null
                                 pendingNewBookUris = uris
                             }
                         }
@@ -184,6 +279,8 @@ class MainActivity : ComponentActivity() {
                         onOpenBook = { book -> activeBook = book },
                         onScanNewBook = { launchScanner(targetBookId = null) },
                         onAddPagesToBook = { book -> launchScanner(targetBookId = book.id) },
+                        onImportNewBook = { launchImport(targetBookId = null) },
+                        onImportToBook = { book -> launchImport(targetBookId = book.id) },
                         onRenameBook = { book, newTitle ->
                             scope.launch {
                                 repository.renameBook(book.id, newTitle)
@@ -213,15 +310,27 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                if (importing) {
+                    AlertDialog(
+                        onDismissRequest = {},
+                        title = { Text("匯入中…") },
+                        text = { CircularProgressIndicator() },
+                        confirmButton = {},
+                    )
+                }
+
                 // Dialog to name newly scanned book
                 pendingNewBookUris?.let { uris ->
                     val defaultName = remember(uris) {
                         val today = LocalDate.now().format(DateTimeFormatter.ofPattern("MM/dd"))
-                        "課本練習 $today"
+                        importTitle ?: "課本練習 $today"
                     }
                     var titleText by remember(uris) { mutableStateOf(defaultName) }
                     AlertDialog(
-                        onDismissRequest = { pendingNewBookUris = null },
+                        onDismissRequest = {
+                            pendingNewBookUris = null
+                            importWorkDir?.deleteRecursively()
+                        },
                         title = { Text("建立新練習本（共 ${uris.size} 頁）") },
                         text = {
                             OutlinedTextField(
@@ -236,18 +345,26 @@ class MainActivity : ComponentActivity() {
                                 onClick = {
                                     val captured = uris
                                     pendingNewBookUris = null
+                                    val workDir = importWorkDir
+                                    importWorkDir = null
                                     scope.launch {
                                         val streams = captured.map { uri ->
                                             { contentResolver.openInputStream(uri) }
                                         }
                                         val created = repository.createBookFromStreams(titleText, streams)
+                                        workDir?.deleteRecursively()
                                         refreshBooks(keepActiveId = created.id)
                                     }
                                 },
                             ) { Text("建立並開始寫字") }
                         },
                         dismissButton = {
-                            TextButton(onClick = { pendingNewBookUris = null }) { Text("取消") }
+                            TextButton(
+                                onClick = {
+                                    pendingNewBookUris = null
+                                    importWorkDir?.deleteRecursively()
+                                },
+                            ) { Text("取消") }
                         },
                     )
                 }

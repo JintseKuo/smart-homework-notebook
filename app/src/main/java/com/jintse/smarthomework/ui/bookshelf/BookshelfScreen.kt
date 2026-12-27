@@ -78,6 +78,8 @@ fun BookshelfScreen(
     onOpenBook: (Book) -> Unit,
     onScanNewBook: () -> Unit,
     onAddPagesToBook: (Book) -> Unit,
+    onImportNewBook: () -> Unit,
+    onImportToBook: (Book) -> Unit,
     onRenameBook: (Book, String) -> Unit,
     onDeleteBook: (Book) -> Unit,
     onDriveAction: () -> Unit,
@@ -183,13 +185,25 @@ fun BookshelfScreen(
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = onScanNewBook,
-                containerColor = Color(0xFF1565C0),
-                contentColor = Color.White,
-                icon = { Icon(Icons.Default.AddAPhoto, contentDescription = null) },
-                text = { Text("掃描新課本", fontWeight = FontWeight.SemiBold) },
-            )
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                ExtendedFloatingActionButton(
+                    onClick = onImportNewBook,
+                    containerColor = Color.White,
+                    contentColor = Color(0xFF1565C0),
+                    text = { Text("匯入 PDF／圖片", fontWeight = FontWeight.SemiBold) },
+                    icon = { Icon(Icons.Default.MenuBook, contentDescription = null) },
+                )
+                ExtendedFloatingActionButton(
+                    onClick = onScanNewBook,
+                    containerColor = Color(0xFF1565C0),
+                    contentColor = Color.White,
+                    icon = { Icon(Icons.Default.AddAPhoto, contentDescription = null) },
+                    text = { Text("掃描新課本", fontWeight = FontWeight.SemiBold) },
+                )
+            }
         },
     ) { innerPadding ->
         Column(
@@ -259,6 +273,7 @@ fun BookshelfScreen(
                             coverFile = coverFile,
                             onClick = { onOpenBook(book) },
                             onAddPages = { onAddPagesToBook(book) },
+                            onImport = { onImportToBook(book) },
                             onRename = { renamingBook = book },
                             onDelete = { deletingBook = book },
                         )
@@ -321,6 +336,7 @@ private fun BookCard(
     coverFile: File?,
     onClick: () -> Unit,
     onAddPages: () -> Unit,
+    onImport: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -397,6 +413,13 @@ private fun BookCard(
                             onClick = {
                                 menuExpanded = false
                                 onAddPages()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("匯入 PDF／圖片") },
+                            onClick = {
+                                menuExpanded = false
+                                onImport()
                             },
                         )
                         DropdownMenuItem(
