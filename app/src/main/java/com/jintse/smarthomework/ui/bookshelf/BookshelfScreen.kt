@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -76,6 +77,7 @@ fun BookshelfScreen(
     repository: BookRepository,
     driveState: DriveUiState,
     onOpenBook: (Book) -> Unit,
+    onSetCategory: (Book, String) -> Unit,
     onScanNewBook: () -> Unit,
     onAddPagesToBook: (Book) -> Unit,
     onImportNewBook: () -> Unit,
@@ -85,6 +87,8 @@ fun BookshelfScreen(
     onDriveAction: () -> Unit,
     onDriveSignOut: () -> Unit,
 ) {
+    var categorizingBook by remember { mutableStateOf<Book?>(null) }
+    var collapsed by remember { mutableStateOf(setOf<String>()) }
     var renamingBook by remember { mutableStateOf<Book?>(null) }
     var deletingBook by remember { mutableStateOf<Book?>(null) }
     var showDriveMenu by remember { mutableStateOf(false) }
@@ -264,7 +268,23 @@ fun BookshelfScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    items(books, key = { it.id }) { book ->
+                    books.groupBy { it.category }.toSortedMap().forEach { (name, shelf) ->
+                    item(key = "shelf:$name", span = { GridItemSpan(maxLineSpan) }) {
+                        Text(
+                            text = (if (name in collapsed) "▶ " else "▼ ") +
+                                "${name.ifEmpty { "未分類" }}（${shelf.size}）",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFFE3D5BD), RoundedCornerShape(8.dp))
+                                .clickable {
+                                    collapsed = if (name in collapsed) collapsed - name else collapsed + name
+                                }
+                                .padding(12.dp),
+                        )
+                    }
+                    items(if (name in collapsed) emptyList() else shelf, key = { it.id }) { book ->
                         val coverFile = book.pages.firstOrNull()?.let {
                             repository.getPageImageFile(book.id, it)
                         }
@@ -276,11 +296,45 @@ fun BookshelfScreen(
                             onImport = { onImportToBook(book) },
                             onRename = { renamingBook = book },
                             onDelete = { deletingBook = book },
+                            onCategory = { categorizingBook = book },
                         )
+                    }
                     }
                 }
             }
         }
+    }
+
+    categorizingBook?.let { target ->
+        var text by remember(target.id) { mutableStateOf(target.category) }
+        AlertDialog(
+            onDismissRequest = { categorizingBook = null },
+            title = { Text("設定分類") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        singleLine = true,
+                        label = { Text("分類名稱（留空為未分類）") },
+                    )
+                    books.map { it.category }.filter { it.isNotEmpty() }.distinct().take(8).forEach {
+                        TextButton(onClick = { text = it }) { Text(it) }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSetCategory(target, text)
+                        categorizingBook = null
+                    },
+                ) { Text("儲存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { categorizingBook = null }) { Text("取消") }
+            },
+        )
     }
 
     renamingBook?.let { target ->
@@ -339,6 +393,7 @@ private fun BookCard(
     onImport: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
+    onCategory: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -420,6 +475,13 @@ private fun BookCard(
                             onClick = {
                                 menuExpanded = false
                                 onImport()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("設定分類") },
+                            onClick = {
+                                menuExpanded = false
+                                onCategory()
                             },
                         )
                         DropdownMenuItem(

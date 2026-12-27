@@ -44,6 +44,7 @@ data class BookPage(
     val imageFileName: String,
     val strokesFileName: String,
     val updatedAt: Long = 0L,
+    val conflict: Boolean = false,
 )
 
 /**
@@ -56,6 +57,7 @@ data class Book(
     val createdAt: Long,
     val updatedAt: Long,
     val pages: List<BookPage> = emptyList(),
+    val category: String = "",
 )
 
 /**

@@ -8,6 +8,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -34,7 +36,9 @@ import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -53,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -87,6 +92,30 @@ fun ReaderWriterScreen(
     var readOnlyMode by remember { mutableStateOf(false) }
     var stylusOnlyMode by remember { mutableStateOf(true) }
     var toolbarVisible by remember { mutableStateOf(true) }
+
+    val prefs = LocalContext.current.getSharedPreferences("guide", 0)
+    var showGuide by remember { mutableStateOf(!prefs.getBoolean("reader_seen", false)) }
+    if (showGuide) {
+        val close = {
+            showGuide = false
+            prefs.edit().putBoolean("reader_seen", true).apply()
+        }
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text("操作說明") },
+            text = {
+                Text(
+                    "✏️ S Pen：書寫（按住側鍵可擦除）\n" +
+                        "👆 手指左右快滑：翻頁（從畫面中間滑）\n" +
+                        "🔍 雙指縮放、點兩下放大；放大時拖曳是移動\n" +
+                        "🔒 鎖定後：點左右邊緣也能翻頁\n" +
+                        "✋ 開啟手指書寫時，需鎖定才能滑動翻頁\n" +
+                        "↔️ 工具列太長時可左右捲動",
+                )
+            },
+            confirmButton = { TextButton(onClick = close) { Text("知道了") } },
+        )
+    }
 
     var pageBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var currentStrokes by remember { mutableStateOf<List<InkStroke>>(emptyList()) }
@@ -199,6 +228,7 @@ fun ReaderWriterScreen(
             ) {
                 Row(
                     modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -211,6 +241,7 @@ fun ReaderWriterScreen(
                                 contentDescription = "返回書櫃",
                             )
                         }
+                        TextButton(onClick = { showGuide = true }) { Text("說明") }
                         Text(
                             text = book.title,
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -228,7 +259,8 @@ fun ReaderWriterScreen(
                             )
                         }
                         Text(
-                            text = if (book.pages.isEmpty()) "0/0" else "${safeIndex + 1}/${book.pages.size}",
+                            text = if (book.pages.isEmpty()) "0/0" else "${safeIndex + 1}/${book.pages.size}" +
+                                if (currentPage?.conflict == true) "（衝突副本）" else "",
                             style = MaterialTheme.typography.labelLarge,
                         )
                         IconButton(

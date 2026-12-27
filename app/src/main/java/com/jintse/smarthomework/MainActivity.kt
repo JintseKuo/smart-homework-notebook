@@ -45,6 +45,18 @@ class MainActivity : ComponentActivity() {
     /** Files shared into the app (e.g. from Samsung Notes) waiting to be imported. */
     private val sharedUris = mutableStateOf<List<Uri>>(emptyList())
 
+    private val syncTick = mutableStateOf(0)
+
+    override fun onStart() {
+        super.onStart()
+        syncTick.value++
+    }
+
+    override fun onStop() {
+        super.onStop()
+        syncTick.value++
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         readShareIntent(intent)
@@ -108,9 +120,13 @@ class MainActivity : ComponentActivity() {
 
                 fun runDriveSync() {
                     val account = driveSyncManager.getSignedInAccount() ?: return
+                    if (driveState.isSyncing) return
+                    driveState = driveState.copy(isSyncing = true)
                     scope.launch {
                         driveState = driveState.copy(isSyncing = true, statusMessage = "正在與 Google Drive 同步...")
-                        val result = driveSyncManager.syncAll(account)
+                        val result = runCatching { driveSyncManager.syncAll(account) }.getOrElse {
+                            com.jintse.smarthomework.sync.SyncResult(0, 0, "同步失敗：${it.localizedMessage}")
+                        }
                         refreshBooks()
                         val msg = if (result.error != null) {
                             result.error
@@ -183,6 +199,13 @@ class MainActivity : ComponentActivity() {
                         sharedUris.value = emptyList()
                         startImport(incoming, null)
                     }
+                }
+
+                // Auto sync on the bookshelf only, so an open page is never overwritten:
+                // app start/resume/leave, and after closing a book.
+                val tick = syncTick.value
+                LaunchedEffect(tick, activeBook?.id) {
+                    if (activeBook == null) runDriveSync()
                 }
 
                 val scannerLauncher = rememberLauncherForActivityResult(
@@ -276,7 +299,16 @@ class MainActivity : ComponentActivity() {
                         books = books,
                         repository = repository,
                         driveState = driveState,
-                        onOpenBook = { book -> activeBook = book },
+                        onOpenBook = { book ->
+                            if (driveState.isSyncing) toast("同步中，請稍候") else activeBook = book
+                        },
+                        onSetCategory = { book, category ->
+                            scope.launch {
+                                repository.setCategory(book.id, category)
+                                refreshBooks(keepActiveId = null)
+                                runDriveSync()
+                            }
+                        },
                         onScanNewBook = { launchScanner(targetBookId = null) },
                         onAddPagesToBook = { book -> launchScanner(targetBookId = book.id) },
                         onImportNewBook = { launchImport(targetBookId = null) },
