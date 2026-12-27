@@ -12,16 +12,6 @@ on:
         required: true
         default: "chore: apply update patch"
         type: string
-      open_pr:
-        description: Open a Pull Request instead of pushing directly to main
-        required: false
-        default: true
-        type: boolean
-      run_tests:
-        description: Run unit tests before committing
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: write
@@ -105,37 +95,31 @@ jobs:
           rm -f -- "$work_file"
 
       - name: Set up JDK 17
-        if: ${{ inputs.run_tests }}
         uses: actions/setup-java@v5
         with:
           java-version: '17'
           distribution: 'temurin'
 
       - name: Set up Android SDK
-        if: ${{ inputs.run_tests }}
         uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
 
       - name: Install Android build tools
-        if: ${{ inputs.run_tests }}
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle
-        if: ${{ inputs.run_tests }}
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
       - name: Run unit tests
-        if: ${{ inputs.run_tests }}
         run: gradle testDebugUnitTest --no-daemon
 
       - name: Commit and push update
         shell: bash
         env:
           COMMIT_MSG: ${{ inputs.commit_message }}
-          OPEN_PR: ${{ inputs.open_pr }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -149,10 +133,6 @@ jobs:
           git add -A
           git commit -m "$COMMIT_MSG"
 
-          if [[ "$OPEN_PR" == "true" ]]; then
-            branch="patch/update-$(date -u +%Y%m%d-%H%M%S)"
-            git push origin "HEAD:refs/heads/$branch"
-            gh pr create --base main --head "$branch" --title "$COMMIT_MSG" --body "Applied via Apply Patch workflow."
-          else
-            git push origin HEAD:main
-          fi
+          branch="patch/update-$(date -u +%Y%m%d-%H%M%S)"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base main --head "$branch" --title "$COMMIT_MSG" --body "Applied via Apply Patch workflow."
