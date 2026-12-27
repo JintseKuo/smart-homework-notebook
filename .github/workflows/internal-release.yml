@@ -165,7 +165,7 @@ jobs:
             exit 1
           fi
           "$tools/aapt" dump badging "$signed" > "$RUNNER_TEMP/badging.txt"
-          if ! grep -Fq "package: name='com.jintse.smarthomework' versionCode='$INTERNAL_VERSION_CODE' " "$RUNNER_TEMP/badging.txt"; then
+          if ! grep -Fq "package: name='com.smart.homeworknotebook' versionCode='$INTERNAL_VERSION_CODE' " "$RUNNER_TEMP/badging.txt"; then
             echo "APK package or version does not match." >&2
             exit 1
           fi

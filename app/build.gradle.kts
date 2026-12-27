@@ -14,7 +14,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.jintse.smarthomework"
+        applicationId = "com.smart.homeworknotebook"
         minSdk = 31
         targetSdk = 35
         // Same scheme as KidsApp-Android: internal releases get a
