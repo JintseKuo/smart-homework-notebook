@@ -1,0 +1,481 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 3e55af9..cb64c7a 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -15,11 +15,20 @@
+         <activity
+             android:name=".MainActivity"
+             android:exported="true"
++            android:launchMode="singleTask"
++            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+             android:windowSoftInputMode="adjustResize">
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN" />
+                 <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
++            <intent-filter>
++                <action android:name="android.intent.action.SEND" />
++                <action android:name="android.intent.action.SEND_MULTIPLE" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <data android:mimeType="application/pdf" />
++                <data android:mimeType="image/*" />
++            </intent-filter>
+         </activity>
+     </application>
+ 
+diff --git a/app/src/main/java/com/jintse/smarthomework/MainActivity.kt b/app/src/main/java/com/jintse/smarthomework/MainActivity.kt
+index 34ff381..644cf4c 100644
+--- a/app/src/main/java/com/jintse/smarthomework/MainActivity.kt
++++ b/app/src/main/java/com/jintse/smarthomework/MainActivity.kt
+@@ -1,6 +1,7 @@
+ package com.jintse.smarthomework
+ 
+ import android.app.Activity
++import android.content.Intent
+ import android.net.Uri
+ import android.os.Bundle
+ import android.widget.Toast
+@@ -13,6 +14,7 @@ import androidx.activity.result.IntentSenderRequest
+ import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.compose.material3.AlertDialog
+ import androidx.compose.material3.Button
++import androidx.compose.material3.CircularProgressIndicator
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.OutlinedTextField
+ import androidx.compose.material3.Text
+@@ -23,8 +25,10 @@ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
+ import androidx.compose.runtime.rememberCoroutineScope
+ import androidx.compose.runtime.setValue
++import androidx.core.content.IntentCompat
+ import com.google.android.gms.auth.api.signin.GoogleSignIn
+ import com.jintse.smarthomework.data.BookRepository
++import com.jintse.smarthomework.importer.DocumentImporter
+ import com.jintse.smarthomework.model.Book
+ import com.jintse.smarthomework.scanner.DocumentScannerHelper
+ import com.jintse.smarthomework.sync.GoogleDriveSyncManager
+@@ -38,12 +42,37 @@ import java.time.format.DateTimeFormatter
+ 
+ class MainActivity : ComponentActivity() {
+ 
++    /** Files shared into the app (e.g. from Samsung Notes) waiting to be imported. */
++    private val sharedUris = mutableStateOf<List<Uri>>(emptyList())
++
++    override fun onNewIntent(intent: Intent) {
++        super.onNewIntent(intent)
++        readShareIntent(intent)
++    }
++
++    private fun readShareIntent(intent: Intent) {
++        val uris = when (intent.action) {
++            Intent.ACTION_SEND -> listOfNotNull(
++                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java),
++            )
++            Intent.ACTION_SEND_MULTIPLE ->
++                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
++                    .orEmpty()
++            else -> emptyList()
++        }
++        // content:// only, so another app cannot point us at our own private files.
++        val safe = uris.filter { it.scheme == "content" }
++        if (safe.isNotEmpty()) sharedUris.value = safe
++    }
++
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         enableEdgeToEdge()
+ 
+         val repository = BookRepository(File(filesDir, "books"))
+         val driveSyncManager = GoogleDriveSyncManager(applicationContext, repository)
++        val importer = DocumentImporter(applicationContext)
++        if (savedInstanceState == null) readShareIntent(intent)
+ 
+         setContent {
+             MaterialTheme {
+@@ -56,6 +85,11 @@ class MainActivity : ComponentActivity() {
+                 // Target book ID when adding pages to an existing book
+                 var appendTargetBookId by remember { mutableStateOf<String?>(null) }
+ 
++                var importing by remember { mutableStateOf(false) }
++                var importTargetBookId by remember { mutableStateOf<String?>(null) }
++                var importWorkDir by remember { mutableStateOf<File?>(null) }
++                var importTitle by remember { mutableStateOf<String?>(null) }
++
+                 var driveState by remember {
+                     mutableStateOf(
+                         DriveUiState(
+@@ -91,6 +125,66 @@ class MainActivity : ComponentActivity() {
+                     refreshBooks(keepActiveId = null)
+                 }
+ 
++                fun toast(message: String) {
++                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
++                }
++
++                fun startImport(uris: List<Uri>, targetBookId: String?) {
++                    if (importing) {
++                        toast("上一個匯入還在處理中")
++                        return
++                    }
++                    importing = true
++                    scope.launch {
++                        val result = importer.import(uris)
++                        if (result.pages.isEmpty()) {
++                            result.workDir.deleteRecursively()
++                            toast("匯入失敗：請從 Samsung Notes 匯出 PDF 或圖片")
++                        } else {
++                            if (result.failedCount > 0) {
++                                toast("有 ${result.failedCount} 個檔案無法匯入")
++                            }
++                            val pageUris = result.pages.map { Uri.fromFile(it) }
++                            if (targetBookId != null) {
++                                repository.appendPagesFromStreams(
++                                    targetBookId,
++                                    pageUris.map { uri -> { contentResolver.openInputStream(uri) } },
++                                )
++                                result.workDir.deleteRecursively()
++                                refreshBooks()
++                                toast("已新增 ${pageUris.size} 頁")
++                            } else {
++                                importWorkDir?.deleteRecursively()
++                                importWorkDir = result.workDir
++                                importTitle = result.suggestedTitle
++                                pendingNewBookUris = pageUris
++                            }
++                        }
++                        importing = false
++                    }
++                }
++
++                val importLauncher = rememberLauncherForActivityResult(
++                    contract = ActivityResultContracts.OpenMultipleDocuments(),
++                ) { uris ->
++                    val target = importTargetBookId
++                    importTargetBookId = null
++                    if (uris.isNotEmpty()) startImport(uris, target)
++                }
++
++                fun launchImport(targetBookId: String?) {
++                    importTargetBookId = targetBookId
++                    importLauncher.launch(arrayOf("application/pdf", "image/*"))
++                }
++
++                val incoming = sharedUris.value
++                LaunchedEffect(incoming) {
++                    if (incoming.isNotEmpty()) {
++                        sharedUris.value = emptyList()
++                        startImport(incoming, null)
++                    }
++                }
++
+                 val scannerLauncher = rememberLauncherForActivityResult(
+                     contract = ActivityResultContracts.StartIntentSenderForResult(),
+                 ) { result ->
+@@ -108,6 +202,7 @@ class MainActivity : ComponentActivity() {
+                                     refreshBooks(keepActiveId = targetId)
+                                 }
+                             } else {
++                                importTitle = null
+                                 pendingNewBookUris = uris
+                             }
+                         }
+@@ -184,6 +279,8 @@ class MainActivity : ComponentActivity() {
+                         onOpenBook = { book -> activeBook = book },
+                         onScanNewBook = { launchScanner(targetBookId = null) },
+                         onAddPagesToBook = { book -> launchScanner(targetBookId = book.id) },
++                        onImportNewBook = { launchImport(targetBookId = null) },
++                        onImportToBook = { book -> launchImport(targetBookId = book.id) },
+                         onRenameBook = { book, newTitle ->
+                             scope.launch {
+                                 repository.renameBook(book.id, newTitle)
+@@ -213,15 +310,27 @@ class MainActivity : ComponentActivity() {
+                     )
+                 }
+ 
++                if (importing) {
++                    AlertDialog(
++                        onDismissRequest = {},
++                        title = { Text("匯入中…") },
++                        text = { CircularProgressIndicator() },
++                        confirmButton = {},
++                    )
++                }
++
+                 // Dialog to name newly scanned book
+                 pendingNewBookUris?.let { uris ->
+                     val defaultName = remember(uris) {
+                         val today = LocalDate.now().format(DateTimeFormatter.ofPattern("MM/dd"))
+-                        "課本練習 $today"
++                        importTitle ?: "課本練習 $today"
+                     }
+                     var titleText by remember(uris) { mutableStateOf(defaultName) }
+                     AlertDialog(
+-                        onDismissRequest = { pendingNewBookUris = null },
++                        onDismissRequest = {
++                            pendingNewBookUris = null
++                            importWorkDir?.deleteRecursively()
++                        },
+                         title = { Text("建立新練習本（共 ${uris.size} 頁）") },
+                         text = {
+                             OutlinedTextField(
+@@ -236,18 +345,26 @@ class MainActivity : ComponentActivity() {
+                                 onClick = {
+                                     val captured = uris
+                                     pendingNewBookUris = null
++                                    val workDir = importWorkDir
++                                    importWorkDir = null
+                                     scope.launch {
+                                         val streams = captured.map { uri ->
+                                             { contentResolver.openInputStream(uri) }
+                                         }
+                                         val created = repository.createBookFromStreams(titleText, streams)
++                                        workDir?.deleteRecursively()
+                                         refreshBooks(keepActiveId = created.id)
+                                     }
+                                 },
+                             ) { Text("建立並開始寫字") }
+                         },
+                         dismissButton = {
+-                            TextButton(onClick = { pendingNewBookUris = null }) { Text("取消") }
++                            TextButton(
++                                onClick = {
++                                    pendingNewBookUris = null
++                                    importWorkDir?.deleteRecursively()
++                                },
++                            ) { Text("取消") }
+                         },
+                     )
+                 }
+diff --git a/app/src/main/java/com/jintse/smarthomework/importer/DocumentImporter.kt b/app/src/main/java/com/jintse/smarthomework/importer/DocumentImporter.kt
+new file mode 100644
+index 0000000..f0de0e7
+--- /dev/null
++++ b/app/src/main/java/com/jintse/smarthomework/importer/DocumentImporter.kt
+@@ -0,0 +1,129 @@
++package com.jintse.smarthomework.importer
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.ImageDecoder
++import android.graphics.pdf.PdfRenderer
++import android.net.Uri
++import android.os.ParcelFileDescriptor
++import android.provider.OpenableColumns
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.withContext
++import java.io.File
++import java.util.UUID
++import kotlin.math.max
++import kotlin.math.roundToInt
++
++data class ImportResult(
++    val workDir: File,
++    val pages: List<File>,
++    val suggestedTitle: String?,
++    val failedCount: Int,
++)
++
++/**
++ * Converts files exported from Samsung Notes (PDF or images) into one JPEG per page.
++ * The native .sdocx format is proprietary and not supported.
++ */
++class DocumentImporter(private val context: Context) {
++
++    suspend fun import(uris: List<Uri>): ImportResult = withContext(Dispatchers.IO) {
++        val workDir = File(context.cacheDir, "import/${UUID.randomUUID()}").apply { mkdirs() }
++        val pages = mutableListOf<File>()
++        var failed = 0
++        for (uri in uris) {
++            ensureActive()
++            val before = pages.size
++            runCatching {
++                val source = File(workDir, "source")
++                val input = checkNotNull(context.contentResolver.openInputStream(uri))
++                input.use { stream -> source.outputStream().use { stream.copyTo(it) } }
++                val header = ByteArray(5)
++                val read = source.inputStream().use { it.read(header) }
++                if (isPdfHeader(header, read)) {
++                    renderPdf(source, workDir, pages)
++                } else {
++                    pages += convertImage(source, workDir, pages.size)
++                }
++                source.delete()
++            }.onFailure {
++                // Drop partially rendered pages of a broken file.
++                while (pages.size > before) pages.removeAt(pages.lastIndex).delete()
++                failed++
++            }
++        }
++        ImportResult(workDir, pages, uris.firstOrNull()?.let(::titleOf), failed)
++    }
++
++    private fun renderPdf(source: File, workDir: File, pages: MutableList<File>) {
++        ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
++            PdfRenderer(fd).use { renderer ->
++                for (i in 0 until renderer.pageCount) {
++                    renderer.openPage(i).use { page ->
++                        val scale = MAX_DIM.toFloat() / max(page.width, page.height)
++                        val bitmap = Bitmap.createBitmap(
++                            (page.width * scale).roundToInt().coerceAtLeast(1),
++                            (page.height * scale).roundToInt().coerceAtLeast(1),
++                            Bitmap.Config.ARGB_8888,
++                        )
++                        bitmap.eraseColor(Color.WHITE)
++                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
++                        pages += saveJpeg(bitmap, workDir, pages.size)
++                    }
++                }
++            }
++        }
++    }
++
++    private fun convertImage(source: File, workDir: File, index: Int): File {
++        val decoded = ImageDecoder.decodeBitmap(ImageDecoder.createSource(source)) { decoder, info, _ ->
++            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
++            val longest = max(info.size.width, info.size.height)
++            if (longest > MAX_DIM) {
++                val scale = MAX_DIM.toFloat() / longest
++                decoder.setTargetSize(
++                    (info.size.width * scale).roundToInt().coerceAtLeast(1),
++                    (info.size.height * scale).roundToInt().coerceAtLeast(1),
++                )
++            }
++        }
++        // Flatten transparency onto white so it does not turn black in JPEG.
++        val flat = Bitmap.createBitmap(decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
++        flat.eraseColor(Color.WHITE)
++        Canvas(flat).drawBitmap(decoded, 0f, 0f, null)
++        decoded.recycle()
++        return saveJpeg(flat, workDir, index)
++    }
++
++    private fun saveJpeg(bitmap: Bitmap, workDir: File, index: Int): File {
++        val file = File(workDir, "page_$index.jpg")
++        try {
++            file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 92, it)) }
++        } finally {
++            bitmap.recycle()
++        }
++        return file
++    }
++
++    private fun titleOf(uri: Uri): String? = runCatching {
++        context.contentResolver.query(
++            uri,
++            arrayOf(OpenableColumns.DISPLAY_NAME),
++            null,
++            null,
++            null,
++        )?.use { cursor ->
++            if (cursor.moveToFirst()) cursor.getString(0)?.substringBeforeLast('.') else null
++        }
++    }.getOrNull()
++
++    private companion object {
++        const val MAX_DIM = 2400
++    }
++}
++
++internal fun isPdfHeader(header: ByteArray, length: Int): Boolean =
++    length >= 5 && String(header, 0, 5, Charsets.US_ASCII) == "%PDF-"
+diff --git a/app/src/main/java/com/jintse/smarthomework/ui/bookshelf/BookshelfScreen.kt b/app/src/main/java/com/jintse/smarthomework/ui/bookshelf/BookshelfScreen.kt
+index 31161db..6252c9c 100644
+--- a/app/src/main/java/com/jintse/smarthomework/ui/bookshelf/BookshelfScreen.kt
++++ b/app/src/main/java/com/jintse/smarthomework/ui/bookshelf/BookshelfScreen.kt
+@@ -78,6 +78,8 @@ fun BookshelfScreen(
+     onOpenBook: (Book) -> Unit,
+     onScanNewBook: () -> Unit,
+     onAddPagesToBook: (Book) -> Unit,
++    onImportNewBook: () -> Unit,
++    onImportToBook: (Book) -> Unit,
+     onRenameBook: (Book, String) -> Unit,
+     onDeleteBook: (Book) -> Unit,
+     onDriveAction: () -> Unit,
+@@ -183,13 +185,25 @@ fun BookshelfScreen(
+             )
+         },
+         floatingActionButton = {
+-            ExtendedFloatingActionButton(
+-                onClick = onScanNewBook,
+-                containerColor = Color(0xFF1565C0),
+-                contentColor = Color.White,
+-                icon = { Icon(Icons.Default.AddAPhoto, contentDescription = null) },
+-                text = { Text("掃描新課本", fontWeight = FontWeight.SemiBold) },
+-            )
++            Column(
++                horizontalAlignment = Alignment.End,
++                verticalArrangement = Arrangement.spacedBy(12.dp),
++            ) {
++                ExtendedFloatingActionButton(
++                    onClick = onImportNewBook,
++                    containerColor = Color.White,
++                    contentColor = Color(0xFF1565C0),
++                    text = { Text("匯入 PDF／圖片", fontWeight = FontWeight.SemiBold) },
++                    icon = { Icon(Icons.Default.MenuBook, contentDescription = null) },
++                )
++                ExtendedFloatingActionButton(
++                    onClick = onScanNewBook,
++                    containerColor = Color(0xFF1565C0),
++                    contentColor = Color.White,
++                    icon = { Icon(Icons.Default.AddAPhoto, contentDescription = null) },
++                    text = { Text("掃描新課本", fontWeight = FontWeight.SemiBold) },
++                )
++            }
+         },
+     ) { innerPadding ->
+         Column(
+@@ -259,6 +273,7 @@ fun BookshelfScreen(
+                             coverFile = coverFile,
+                             onClick = { onOpenBook(book) },
+                             onAddPages = { onAddPagesToBook(book) },
++                            onImport = { onImportToBook(book) },
+                             onRename = { renamingBook = book },
+                             onDelete = { deletingBook = book },
+                         )
+@@ -321,6 +336,7 @@ private fun BookCard(
+     coverFile: File?,
+     onClick: () -> Unit,
+     onAddPages: () -> Unit,
++    onImport: () -> Unit,
+     onRename: () -> Unit,
+     onDelete: () -> Unit,
+ ) {
+@@ -399,6 +415,13 @@ private fun BookCard(
+                                 onAddPages()
+                             },
+                         )
++                        DropdownMenuItem(
++                            text = { Text("匯入 PDF／圖片") },
++                            onClick = {
++                                menuExpanded = false
++                                onImport()
++                            },
++                        )
+                         DropdownMenuItem(
+                             text = { Text("重新命名") },
+                             onClick = {
+diff --git a/app/src/test/java/com/jintse/smarthomework/DocumentImporterTest.kt b/app/src/test/java/com/jintse/smarthomework/DocumentImporterTest.kt
+new file mode 100644
+index 0000000..df11638
+--- /dev/null
++++ b/app/src/test/java/com/jintse/smarthomework/DocumentImporterTest.kt
+@@ -0,0 +1,16 @@
++package com.jintse.smarthomework
++
++import com.jintse.smarthomework.importer.isPdfHeader
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class DocumentImporterTest {
++
++    @Test
++    fun detectsPdfByHeader() {
++        assertTrue(isPdfHeader("%PDF-".toByteArray(), 5))
++        assertFalse(isPdfHeader(byteArrayOf(-1, -40, -1, -32, 0), 5))
++        assertFalse(isPdfHeader(ByteArray(5), -1))
++    }
++}
