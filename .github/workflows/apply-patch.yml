@@ -1,0 +1,158 @@
+name: Apply Patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      patch_source:
+        description: Repo path (e.g. patches/update.patch or patches/update.zip) or HTTPS URL
+        required: true
+        type: string
+      commit_message:
+        description: Commit message for the applied update
+        required: true
+        default: "chore: apply update patch"
+        type: string
+      open_pr:
+        description: Open a Pull Request instead of pushing directly to main
+        required: false
+        default: true
+        type: boolean
+      run_tests:
+        description: Run unit tests before committing
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: apply-patch
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Fetch and apply patch or archive
+        shell: bash
+        env:
+          PATCH_SOURCE: ${{ inputs.patch_source }}
+        run: |
+          set -euo pipefail
+          src="$PATCH_SOURCE"
+          if [[ -z "$src" ]]; then
+            echo "patch_source is required." >&2
+            exit 1
+          fi
+
+          work_file="$RUNNER_TEMP/update_bundle"
+          local_cleanup=""
+
+          if [[ "$src" =~ ^https:// ]]; then
+            echo "Downloading patch from URL..."
+            curl --fail --location --silent --show-error "$src" -o "$work_file"
+            ext_hint="${src%%\?*}"
+          else
+            if [[ "$src" == *".."* || "$src" == /* ]]; then
+              echo "Invalid repo-relative path: $src" >&2
+              exit 1
+            fi
+            if [[ ! -f "$src" ]]; then
+              echo "File not found in repo: $src" >&2
+              exit 1
+            fi
+            cp "$src" "$work_file"
+            ext_hint="$src"
+            if [[ "$src" == patches/* ]]; then
+              local_cleanup="$src"
+            fi
+          fi
+
+          case "$ext_hint" in
+            *.zip)
+              echo "Unpacking .zip archive..."
+              if unzip -Z1 "$work_file" | grep -qE '(^/|^\.\./|/\.\./)'; then
+                echo "Unsafe path detected in zip archive." >&2
+                exit 1
+              fi
+              unzip -o "$work_file" -d .
+              ;;
+            *.tar.gz|*.tgz)
+              echo "Unpacking .tar.gz archive..."
+              if tar -tzf "$work_file" | grep -qE '(^/|^\.\./|/\.\./)'; then
+                echo "Unsafe path detected in tar archive." >&2
+                exit 1
+              fi
+              tar -xzf "$work_file" -C .
+              ;;
+            *)
+              echo "Applying git patch..."
+              git apply --3way --whitespace=nowarn "$work_file"
+              ;;
+          esac
+
+          if [[ -n "$local_cleanup" && -f "$local_cleanup" ]]; then
+            rm -f -- "$local_cleanup"
+          fi
+          rm -f -- "$work_file"
+
+      - name: Set up JDK 17
+        if: ${{ inputs.run_tests }}
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK
+        if: ${{ inputs.run_tests }}
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android build tools
+        if: ${{ inputs.run_tests }}
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        if: ${{ inputs.run_tests }}
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Run unit tests
+        if: ${{ inputs.run_tests }}
+        run: gradle testDebugUnitTest --no-daemon
+
+      - name: Commit and push update
+        shell: bash
+        env:
+          COMMIT_MSG: ${{ inputs.commit_message }}
+          OPEN_PR: ${{ inputs.open_pr }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "No changes to commit after applying patch."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "$COMMIT_MSG"
+
+          if [[ "$OPEN_PR" == "true" ]]; then
+            branch="patch/update-$(date -u +%Y%m%d-%H%M%S)"
+            git push origin "HEAD:refs/heads/$branch"
+            gh pr create --base main --head "$branch" --title "$COMMIT_MSG" --body "Applied via Apply Patch workflow."
+          else
+            git push origin HEAD:main
+          fi

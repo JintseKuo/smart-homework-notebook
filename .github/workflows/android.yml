@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   build:
+    if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
 
     steps:
@@ -20,6 +21,14 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
       # This repo has no Gradle wrapper yet, so CI provides Gradle
       # directly (same 8.9 as KidsApp-Android's wrapper).
       - name: Set up Gradle
@@ -27,5 +36,6 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Run unit tests
-        run: gradle testDebugUnitTest --no-daemon
+      - name: Run unit tests and build internal APK
+        run: gradle testDebugUnitTest assembleInternal --no-daemon
+

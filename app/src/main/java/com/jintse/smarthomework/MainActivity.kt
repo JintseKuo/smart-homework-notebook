@@ -1,139 +1,251 @@
 package com.jintse.smarthomework
 
 import android.app.Activity
-import android.content.Intent
-import android.graphics.*
 import android.net.Uri
 import android.os.Bundle
-import android.view.MotionEvent
-import android.view.View
-import android.widget.*
-import org.json.JSONArray
-import org.json.JSONObject
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.jintse.smarthomework.data.BookRepository
+import com.jintse.smarthomework.model.Book
+import com.jintse.smarthomework.scanner.DocumentScannerHelper
+import com.jintse.smarthomework.sync.GoogleDriveSyncManager
+import com.jintse.smarthomework.ui.bookshelf.BookshelfScreen
+import com.jintse.smarthomework.ui.bookshelf.DriveUiState
+import com.jintse.smarthomework.ui.writer.ReaderWriterScreen
+import kotlinx.coroutines.launch
 import java.io.File
-import java.io.FileOutputStream
-import kotlin.math.min
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 
-class MainActivity : Activity() {
-  private lateinit var page: InkView
-  private val imageFile by lazy { File(filesDir, "page.jpg") }
-  private val inkFile by lazy { File(filesDir, "ink.json") }
-  override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-    val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-    val toolbar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-    fun button(label: String, action: () -> Unit) {
-      toolbar.addView(Button(this).apply { text = label; setOnClickListener { action() } }, LinearLayout.LayoutParams(0, -2, 1f))
-    }
-    page = InkView()
-    button("Import") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { type = "image/*"; addCategory(Intent.CATEGORY_OPENABLE) }, 1) }
-    button("Ink on/off") { page.showInk = !page.showInk; page.invalidate() }
-    button("Pen/Eraser") { page.eraser = !page.eraser; Toast.makeText(this, if(page.eraser) "Eraser" else "Pen", Toast.LENGTH_SHORT).show() }
-    button("Undo") { page.undo() }
-    button("Redo") { page.redo() }
-    root.addView(toolbar)
-    root.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
-    setContentView(root)
-    page.load()
-  }
-  @Deprecated("Activity result API kept for minimal dependency-free starter")
-  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-    super.onActivityResult(requestCode, resultCode, data)
-    if(requestCode == 1 && resultCode == RESULT_OK) {
-      val uri: Uri = data?.data ?: return
-      try {
-        // Decode to a bounded bitmap before storing, to avoid large photo OOMs on 4GB devices.
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        var sample = 1
-        while(bounds.outWidth / sample > 2200 || bounds.outHeight / sample > 2200) sample *= 2
-        val options = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
-          ?: throw IllegalArgumentException("Unable to decode image")
-        FileOutputStream(imageFile).use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
-        bmp.recycle()
-        page.clearAll()
-        page.load()
-      } catch(e: Exception) { Toast.makeText(this, "Import failed: ${e.message}", Toast.LENGTH_LONG).show() }
-    }
-  }
-  override fun onPause() { super.onPause(); page.save() }
+class MainActivity : ComponentActivity() {
 
-  private data class Stroke(val points: MutableList<PointF> = mutableListOf(), val widths: MutableList<Float> = mutableListOf())
-  private inner class InkView : View(this@MainActivity) {
-    var showInk = true
-    var eraser = false
-    private val strokes = mutableListOf<Stroke>()
-    private val undone = mutableListOf<Stroke>()
-    private var active: Stroke? = null
-    private var bitmap: Bitmap? = null
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLUE; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
-    private val imageRect = RectF()
-    private var scale = 1f
-    override fun onDraw(canvas: Canvas) {
-      super.onDraw(canvas)
-      canvas.drawColor(Color.rgb(246,246,246))
-      val bmp = bitmap
-      if(bmp != null) {
-        scale = min(width.toFloat()/bmp.width, height.toFloat()/bmp.height)
-        val w=bmp.width*scale; val h=bmp.height*scale
-        imageRect.set((width-w)/2,(height-h)/2,(width+w)/2,(height+h)/2)
-        canvas.drawBitmap(bmp, null, imageRect, Paint(Paint.FILTER_BITMAP_FLAG))
-      } else { imageRect.set(0f,0f,width.toFloat(),height.toFloat()); scale=1f }
-      if(!showInk) return
-      canvas.save(); canvas.clipRect(imageRect)
-      strokes.forEach { drawStroke(canvas,it) }
-      active?.let { drawStroke(canvas,it) }
-      canvas.restore()
-    }
-    private fun drawStroke(canvas: Canvas, s: Stroke) {
-      if(s.points.isEmpty()) return
-      for(i in 1 until s.points.size) {
-        paint.strokeWidth = (s.widths.getOrElse(i){3f} * scale).coerceAtLeast(1f)
-        val a=s.points[i-1]; val b=s.points[i]
-        canvas.drawLine(imageRect.left+a.x*scale,imageRect.top+a.y*scale,imageRect.left+b.x*scale,imageRect.top+b.y*scale,paint)
-      }
-      if(s.points.size==1) { val p=s.points[0]; canvas.drawCircle(imageRect.left+p.x*scale,imageRect.top+p.y*scale,2f*scale,paint) }
-    }
-    private fun mapped(event: MotionEvent) = PointF((event.x-imageRect.left)/scale,(event.y-imageRect.top)/scale)
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-      // Accept stylus only, so palms/fingers do not draw. Samsung S Pen reports TOOL_TYPE_STYLUS.
-      if(event.getToolType(0) != MotionEvent.TOOL_TYPE_STYLUS) return false
-      when(event.actionMasked) {
-        MotionEvent.ACTION_DOWN -> {
-          if(!imageRect.contains(event.x,event.y)) return false
-          if(eraser) { erase(mapped(event)); return true }
-          active=Stroke(); addPoint(event); invalidate(); return true
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        val repository = BookRepository(File(filesDir, "books"))
+        val driveSyncManager = GoogleDriveSyncManager(applicationContext, repository)
+
+        setContent {
+            MaterialTheme {
+                val scope = rememberCoroutineScope()
+                var books by remember { mutableStateOf<List<Book>>(emptyList()) }
+                var activeBook by remember { mutableStateOf<Book?>(null) }
+
+                // Pending scanned URIs waiting for a book title
+                var pendingNewBookUris by remember { mutableStateOf<List<Uri>?>(null) }
+                // Target book ID when adding pages to an existing book
+                var appendTargetBookId by remember { mutableStateOf<String?>(null) }
+
+                var driveState by remember {
+                    mutableStateOf(
+                        DriveUiState(
+                            signedInEmail = driveSyncManager.getSignedInAccount()?.email,
+                        ),
+                    )
+                }
+
+                suspend fun refreshBooks(keepActiveId: String? = activeBook?.id) {
+                    val loaded = repository.listBooks()
+                    books = loaded
+                    if (keepActiveId != null) {
+                        activeBook = loaded.find { it.id == keepActiveId }
+                    }
+                }
+
+                fun runDriveSync() {
+                    val account = driveSyncManager.getSignedInAccount() ?: return
+                    scope.launch {
+                        driveState = driveState.copy(isSyncing = true, statusMessage = "正在與 Google Drive 同步...")
+                        val result = driveSyncManager.syncAll(account)
+                        refreshBooks()
+                        val msg = if (result.error != null) {
+                            result.error
+                        } else {
+                            "同步完成：上傳 ${result.uploaded} 本、下載 ${result.downloaded} 本"
+                        }
+                        driveState = driveState.copy(isSyncing = false, statusMessage = msg)
+                    }
+                }
+
+                LaunchedEffect(Unit) {
+                    refreshBooks(keepActiveId = null)
+                }
+
+                val scannerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartIntentSenderForResult(),
+                ) { result ->
+                    if (result.resultCode == Activity.RESULT_OK) {
+                        val uris = DocumentScannerHelper.extractScannedPageUris(result.data)
+                        if (uris.isNotEmpty()) {
+                            val targetId = appendTargetBookId
+                            if (targetId != null) {
+                                appendTargetBookId = null
+                                scope.launch {
+                                    val streams = uris.map { uri ->
+                                        { contentResolver.openInputStream(uri) }
+                                    }
+                                    repository.appendPagesFromStreams(targetId, streams)
+                                    refreshBooks(keepActiveId = targetId)
+                                }
+                            } else {
+                                pendingNewBookUris = uris
+                            }
+                        }
+                    } else {
+                        appendTargetBookId = null
+                    }
+                }
+
+                val signInLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartActivityForResult(),
+                ) { result ->
+                    val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+                    runCatching { task.result }.onSuccess { account ->
+                        driveState = driveState.copy(
+                            signedInEmail = account.email,
+                            statusMessage = "已登入 ${account.email}",
+                        )
+                        runDriveSync()
+                    }.onFailure { e ->
+                        driveState = driveState.copy(
+                            statusMessage = "Google 登入未完成：${e.localizedMessage ?: "請確認 OAuth 設定"}",
+                        )
+                    }
+                }
+
+                fun launchScanner(targetBookId: String?) {
+                    appendTargetBookId = targetBookId
+                    DocumentScannerHelper.getStartScanIntentSender(
+                        activity = this@MainActivity,
+                        onReady = { intentSender ->
+                            scannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+                        },
+                        onError = { e ->
+                            appendTargetBookId = null
+                            Toast.makeText(
+                                this@MainActivity,
+                                "無法啟動掃描器：${e.localizedMessage}",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        },
+                    )
+                }
+
+                val openedBook = activeBook
+                if (openedBook != null) {
+                    BackHandler {
+                        scope.launch {
+                            refreshBooks(keepActiveId = null)
+                            activeBook = null
+                        }
+                    }
+                    ReaderWriterScreen(
+                        book = openedBook,
+                        repository = repository,
+                        onBack = {
+                            scope.launch {
+                                refreshBooks(keepActiveId = null)
+                                activeBook = null
+                            }
+                        },
+                        onAddPages = { launchScanner(openedBook.id) },
+                    )
+                } else {
+                    BookshelfScreen(
+                        books = books,
+                        repository = repository,
+                        driveState = driveState,
+                        onOpenBook = { book -> activeBook = book },
+                        onScanNewBook = { launchScanner(targetBookId = null) },
+                        onAddPagesToBook = { book -> launchScanner(targetBookId = book.id) },
+                        onRenameBook = { book, newTitle ->
+                            scope.launch {
+                                repository.renameBook(book.id, newTitle)
+                                refreshBooks(keepActiveId = null)
+                            }
+                        },
+                        onDeleteBook = { book ->
+                            scope.launch {
+                                repository.deleteBook(book.id)
+                                refreshBooks(keepActiveId = null)
+                            }
+                        },
+                        onDriveAction = {
+                            val account = driveSyncManager.getSignedInAccount()
+                            if (account == null) {
+                                signInLauncher.launch(driveSyncManager.getSignInIntent())
+                            } else {
+                                runDriveSync()
+                            }
+                        },
+                        onDriveSignOut = {
+                            scope.launch {
+                                driveSyncManager.signOut()
+                                driveState = DriveUiState(statusMessage = "已登出 Google 帳號")
+                            }
+                        },
+                    )
+                }
+
+                // Dialog to name newly scanned book
+                pendingNewBookUris?.let { uris ->
+                    val defaultName = remember(uris) {
+                        val today = LocalDate.now().format(DateTimeFormatter.ofPattern("MM/dd"))
+                        "課本練習 $today"
+                    }
+                    var titleText by remember(uris) { mutableStateOf(defaultName) }
+                    AlertDialog(
+                        onDismissRequest = { pendingNewBookUris = null },
+                        title = { Text("建立新練習本（共 ${uris.size} 頁）") },
+                        text = {
+                            OutlinedTextField(
+                                value = titleText,
+                                onValueChange = { titleText = it },
+                                singleLine = true,
+                                label = { Text("書名（例如：數學課本、國語習作）") },
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    val captured = uris
+                                    pendingNewBookUris = null
+                                    scope.launch {
+                                        val streams = captured.map { uri ->
+                                            { contentResolver.openInputStream(uri) }
+                                        }
+                                        val created = repository.createBookFromStreams(titleText, streams)
+                                        refreshBooks(keepActiveId = created.id)
+                                    }
+                                },
+                            ) { Text("建立並開始寫字") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingNewBookUris = null }) { Text("取消") }
+                        },
+                    )
+                }
+            }
         }
-        MotionEvent.ACTION_MOVE -> { if(eraser) erase(mapped(event)) else addPoint(event); invalidate(); return true }
-        MotionEvent.ACTION_UP -> { if(!eraser) { addPoint(event); active?.let { strokes.add(it); undone.clear() }; active=null; save() }; invalidate(); return true }
-        MotionEvent.ACTION_CANCEL -> { active=null; invalidate(); return true }
-      }
-      return true
     }
-    private fun addPoint(event: MotionEvent) {
-      active?.apply { points.add(mapped(event)); widths.add(2f + 3f*event.pressure.coerceIn(0f,1f)) }
-    }
-    private fun erase(p: PointF) {
-      // V0.1 eraser removes entire intersecting strokes, not individual stroke segments.
-      val hit = strokes.indexOfLast { s -> s.points.any { q -> (q.x-p.x)*(q.x-p.x)+(q.y-p.y)*(q.y-p.y)<400f } }
-      if(hit>=0) { undone.clear(); strokes.removeAt(hit); save(); invalidate() }
-    }
-    fun undo() { if(strokes.isNotEmpty()) { undone.add(strokes.removeAt(strokes.lastIndex)); save(); invalidate() } }
-    fun redo() { if(undone.isNotEmpty()) { strokes.add(undone.removeAt(undone.lastIndex)); save(); invalidate() } }
-    fun clearAll() { strokes.clear(); undone.clear(); active=null; save() }
-    fun save() {
-      val arr=JSONArray()
-      strokes.forEach { s -> val points=JSONArray(); s.points.forEachIndexed { i,p -> points.put(JSONArray().put(p.x.toDouble()).put(p.y.toDouble()).put(s.widths[i].toDouble())) }; arr.put(points) }
-      inkFile.writeText(arr.toString())
-    }
-    fun load() {
-      bitmap?.recycle(); bitmap = if(imageFile.exists()) BitmapFactory.decodeFile(imageFile.path) else null
-      strokes.clear(); undone.clear()
-      try {
-        if(inkFile.exists()) { val arr=JSONArray(inkFile.readText()); for(i in 0 until arr.length()) { val pts=arr.getJSONArray(i); val s=Stroke(); for(j in 0 until pts.length()) { val a=pts.getJSONArray(j); s.points.add(PointF(a.getDouble(0).toFloat(),a.getDouble(1).toFloat())); s.widths.add(a.getDouble(2).toFloat()) }; strokes.add(s) } }
-      } catch(e: Exception) { Toast.makeText(this@MainActivity,"Ink load failed",Toast.LENGTH_SHORT).show() }
-      invalidate()
-    }
-  }
 }

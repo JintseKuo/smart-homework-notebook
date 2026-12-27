@@ -17,6 +17,8 @@ concurrency:
 
 jobs:
   release:
+    if: github.actor == github.repository_owner
+    environment: my-release
     runs-on: ubuntu-latest
     steps:
       - name: Check branch
