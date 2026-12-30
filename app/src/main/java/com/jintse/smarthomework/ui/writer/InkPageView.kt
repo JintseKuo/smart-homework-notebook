@@ -18,7 +18,6 @@ import com.jintse.smarthomework.model.StrokePoint
 import com.jintse.smarthomework.model.WritingTool
 import java.util.UUID
 import kotlin.math.max
-import kotlin.math.min
 
 /**
  * High-responsiveness S Pen writing & textbook reading view.
@@ -405,7 +404,7 @@ class InkPageView(context: Context) : View(context) {
         if (rect.width() <= 1f || rect.height() <= 1f) return null
         val nx = (sx - rect.left) / rect.width()
         val ny = (sy - rect.top) / rect.height()
-        // Allow slight margin (-0.02..1.02) so strokes near page edges don't clip awkwardly
+        // Allow slight margin (-0.05..1.05) so strokes near page edges don't clip awkwardly
         if (nx < -0.05f || nx > 1.05f || ny < -0.05f || ny > 1.05f) return null
         return nx.coerceIn(0f, 1f) to ny.coerceIn(0f, 1f)
     }
