@@ -100,45 +100,50 @@ class GoogleDriveSyncManager(
         val rootFolderId = findOrCreateFolder(token, ROOT_FOLDER_NAME, parentId = null)
             ?: return@withContext SyncResult(0, 0, "無法建立 Google Drive 資料夾")
 
-        val remoteBookFolders = listFilesInFolder(token, rootFolderId)
-            .filter { it.mimeType == FOLDER_MIME }
-            .associateBy { it.name }
+        runCatching {
+            val remoteBookFolders = listFilesInFolder(token, rootFolderId)
+                .filter { it.mimeType == FOLDER_MIME }
+                .associateBy { it.name }
 
-        val localBooks = repository.listBooks().associateBy { it.id }
-        val allBookIds = (localBooks.keys + remoteBookFolders.keys).toSet()
+            val localBooks = repository.listBooks().associateBy { it.id }
+            val allBookIds = (localBooks.keys + remoteBookFolders.keys).toSet()
 
-        var uploadedCount = 0
-        var downloadedCount = 0
+            var uploadedCount = 0
+            var downloadedCount = 0
 
-        for (bookId in allBookIds) {
-            val localBook = localBooks[bookId]
-            val remoteFolder = remoteBookFolders[bookId]
+            for (bookId in allBookIds) {
+                val localBook = localBooks[bookId]
+                val remoteFolder = remoteBookFolders[bookId]
 
-            if (localBook != null && remoteFolder == null) {
-                // New local book -> upload entire book
-                val folderId = findOrCreateFolder(token, bookId, rootFolderId) ?: continue
-                uploadBook(token, folderId, localBook)
-                localBook.pages.forEach {
-                    markSynced(bookId, it.id, repository.loadPageStrokes(bookId, it).updatedAt)
-                }
-                uploadedCount++
-            } else if (localBook == null && remoteFolder != null) {
-                // New remote book -> download entire book
-                if (downloadBook(token, bookId, remoteFolder.id)) {
-                    repository.getBook(bookId)?.pages?.forEach {
+                if (localBook != null && remoteFolder == null) {
+                    // New local book -> upload entire book
+                    val folderId = findOrCreateFolder(token, bookId, rootFolderId)
+                        ?: throw java.io.IOException("無法建立課本資料夾（$bookId）")
+                    uploadBook(token, folderId, localBook)
+                    localBook.pages.forEach {
                         markSynced(bookId, it.id, repository.loadPageStrokes(bookId, it).updatedAt)
                     }
-                    downloadedCount++
+                    uploadedCount++
+                } else if (localBook == null && remoteFolder != null) {
+                    // New remote book -> download entire book
+                    if (downloadBook(token, bookId, remoteFolder.id)) {
+                        repository.getBook(bookId)?.pages?.forEach {
+                            markSynced(bookId, it.id, repository.loadPageStrokes(bookId, it).updatedAt)
+                        }
+                        downloadedCount++
+                    }
+                } else if (localBook != null && remoteFolder != null) {
+                    // Both exist -> sync pages & strokes by timestamp
+                    val (up, down) = syncExistingBook(token, localBook, remoteFolder.id)
+                    if (up) uploadedCount++
+                    if (down) downloadedCount++
                 }
-            } else if (localBook != null && remoteFolder != null) {
-                // Both exist -> sync pages & strokes by timestamp
-                val (up, down) = syncExistingBook(token, localBook, remoteFolder.id)
-                if (up) uploadedCount++
-                if (down) downloadedCount++
             }
-        }
 
-        SyncResult(uploaded = uploadedCount, downloaded = downloadedCount, error = null)
+            SyncResult(uploaded = uploadedCount, downloaded = downloadedCount, error = null)
+        }.getOrElse { e ->
+            SyncResult(uploaded = 0, downloaded = 0, error = "同步失敗：${e.localizedMessage ?: "網路或權限錯誤"}")
+        }
     }
 
     private suspend fun uploadBook(token: String, folderId: String, book: Book) {
@@ -396,13 +401,12 @@ class GoogleDriveSyncManager(
         file: File,
         existingFileId: String?,
     ): Boolean {
-        if (existingFileId != null) {
-            val req = Request.Builder()
+        val req = if (existingFileId != null) {
+            Request.Builder()
                 .url("https://www.googleapis.com/upload/drive/v3/files/$existingFileId?uploadType=media")
                 .addHeader("Authorization", "Bearer $token")
                 .patch(file.asRequestBody(mimeType.toMediaType()))
                 .build()
-            return client.newCall(req).execute().use { it.isSuccessful }
         } else {
             val metadataJson = """{"name":"$fileName","parents":["$parentId"]}"""
             val multipart = MultipartBody.Builder()
@@ -410,12 +414,17 @@ class GoogleDriveSyncManager(
                 .addPart(metadataJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .addPart(file.asRequestBody(mimeType.toMediaType()))
                 .build()
-            val req = Request.Builder()
+            Request.Builder()
                 .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
                 .addHeader("Authorization", "Bearer $token")
                 .post(multipart)
                 .build()
-            return client.newCall(req).execute().use { it.isSuccessful }
+        }
+        return client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw java.io.IOException("上傳 $fileName 失敗（HTTP ${resp.code}）")
+            }
+            true
         }
     }
 
