@@ -1,3 +1,38 @@
+name: Apply Patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      patch_source:
+        description: Repo path (e.g. patches/update.patch or patches/update.zip) or HTTPS URL
+        required: true
+        type: string
+      commit_message:
+        description: Commit message for the applied update
+        required: true
+        default: "chore: apply update patch"
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: apply-patch
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    if: github.actor == github.repository_owner
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 1
+
       - name: Fetch and apply patch or archive
         shell: bash
         env:
@@ -85,3 +120,46 @@
             git clean -fd
             exit 1
           fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Run unit tests
+        run: gradle testDebugUnitTest --no-daemon
+
+      - name: Commit and push update
+        shell: bash
+        env:
+          COMMIT_MSG: ${{ inputs.commit_message }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "No changes to commit after applying patch."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "$COMMIT_MSG"
+
+          branch="patch/update-$(date -u +%Y%m%d-%H%M%S)"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base main --head "$branch" --title "$COMMIT_MSG" --body "Applied via Apply Patch workflow."
