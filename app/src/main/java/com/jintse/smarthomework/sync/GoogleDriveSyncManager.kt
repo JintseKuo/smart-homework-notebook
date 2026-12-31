@@ -102,7 +102,7 @@ class GoogleDriveSyncManager(
 
         runCatching {
             val remoteBookFolders = listFilesInFolder(token, rootFolderId)
-                .filter { it.mimeType == FOLDER_MIME }
+                .filter { it.mimeType == FOLDER_MIME && BookRepository.isSafePathSegment(it.name) }
                 .associateBy { it.name }
 
             val localBooks = repository.listBooks().associateBy { it.id }
@@ -340,8 +340,11 @@ class GoogleDriveSyncManager(
             .firstOrNull { it.mimeType == FOLDER_MIME && it.name == name }
         if (existing != null) return existing.id
 
-        val parentPart = if (parentId != null) ""","parents":["$parentId"]""" else ""
-        val bodyJson = """{"name":"$name","mimeType":"$FOLDER_MIME"$parentPart}"""
+        val bodyJson = if (parentId != null) {
+            json.encodeToString(DriveChildFolderCreateRequest(name = name, mimeType = FOLDER_MIME, parents = listOf(parentId)))
+        } else {
+            json.encodeToString(DriveRootFolderCreateRequest(name = name, mimeType = FOLDER_MIME))
+        }
         val req = Request.Builder()
             .url("https://www.googleapis.com/drive/v3/files?fields=id")
             .addHeader("Authorization", "Bearer $token")
@@ -356,7 +359,7 @@ class GoogleDriveSyncManager(
 
     private fun listFilesInFolder(token: String, parentId: String?): List<DriveFileItem> {
         val query = if (parentId != null) {
-            "'$parentId' in parents and trashed = false"
+            "'${escapeDriveQueryLiteral(parentId)}' in parents and trashed = false"
         } else {
             "'root' in parents and trashed = false"
         }
@@ -402,7 +405,9 @@ class GoogleDriveSyncManager(
                 .patch(file.asRequestBody(mimeType.toMediaType()))
                 .build()
         } else {
-            val metadataJson = """{"name":"$fileName","parents":["$parentId"]}"""
+            val metadataJson = json.encodeToString(
+                DriveFileMetadataRequest(name = fileName, parents = listOf(parentId)),
+            )
             val multipart = MultipartBody.Builder()
                 .setType("multipart/related".toMediaType())
                 .addPart(metadataJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -421,6 +426,25 @@ class GoogleDriveSyncManager(
             true
         }
     }
+
+    @Serializable
+    private data class DriveRootFolderCreateRequest(
+        val name: String,
+        val mimeType: String,
+    )
+
+    @Serializable
+    private data class DriveChildFolderCreateRequest(
+        val name: String,
+        val mimeType: String,
+        val parents: List<String>,
+    )
+
+    @Serializable
+    private data class DriveFileMetadataRequest(
+        val name: String,
+        val parents: List<String>,
+    )
 
     @Serializable
     private data class DriveIdResponse(val id: String)
@@ -450,3 +474,7 @@ internal fun isConflict(base: Long?, local: PageStrokes, remote: PageStrokes): B
     if (base == null) return local.strokes.isNotEmpty() && remote.strokes.isNotEmpty()
     return local.updatedAt != base && remote.updatedAt != base
 }
+
+/** Escapes backslashes and single quotes for Google Drive API v3 query string literals. */
+internal fun escapeDriveQueryLiteral(value: String): String =
+    value.replace("\\", "\\\\").replace("'", "\\'")
