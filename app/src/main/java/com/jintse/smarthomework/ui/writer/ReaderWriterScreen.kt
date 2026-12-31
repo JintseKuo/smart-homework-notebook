@@ -49,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -85,6 +86,8 @@ fun ReaderWriterScreen(
     var currentPageIndex by remember(book.id) { mutableIntStateOf(0) }
     val safeIndex = currentPageIndex.coerceIn(0, (book.pages.size - 1).coerceAtLeast(0))
     val currentPage = book.pages.getOrNull(safeIndex)
+    val prevPage = book.pages.getOrNull(safeIndex - 1)
+    val nextPage = book.pages.getOrNull(safeIndex + 1)
 
     var activeTool by remember { mutableStateOf(WritingTool.PEN) }
     var activeColor by remember { mutableStateOf(PenColor.BLACK) }
@@ -92,6 +95,7 @@ fun ReaderWriterScreen(
     var readOnlyMode by remember { mutableStateOf(false) }
     var stylusOnlyMode by remember { mutableStateOf(true) }
     var toolbarVisible by remember { mutableStateOf(true) }
+    var inkViewRef by remember { mutableStateOf<InkPageView?>(null) }
 
     val prefs = LocalContext.current.getSharedPreferences("guide", 0)
     var showGuide by remember { mutableStateOf(!prefs.getBoolean("reader_seen", false)) }
@@ -106,7 +110,7 @@ fun ReaderWriterScreen(
             text = {
                 Text(
                     "✏️ S Pen：書寫（按住側鍵可擦除）\n" +
-                        "👆 手指左右快滑：翻頁（從畫面中間滑）\n" +
+                        "📖 手指左右滑動：翻書特效翻頁（含防誤觸，拉動不夠長會自動彈回）\n" +
                         "🔍 雙指縮放、點兩下放大；放大時拖曳是移動\n" +
                         "🔒 鎖定後：點左右邊緣也能翻頁\n" +
                         "✋ 開啟手指書寫時，需鎖定才能滑動翻頁\n" +
@@ -117,51 +121,93 @@ fun ReaderWriterScreen(
         )
     }
 
-    var pageBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var currentStrokes by remember { mutableStateOf<List<InkStroke>>(emptyList()) }
+    // 3-page window cache (prev, current, next) so book-flip animation reveals real adjacent pages immediately.
+    val bitmapCache = remember(book.id) { mutableStateMapOf<String, Bitmap>() }
+    val strokesCache = remember(book.id) { mutableStateMapOf<String, List<InkStroke>>() }
 
     val undoStack = remember { mutableStateListOf<List<InkStroke>>() }
     val redoStack = remember { mutableStateListOf<List<InkStroke>>() }
 
-    // Load page bitmap and strokes whenever page changes
+    // Clear undo/redo history only when the active page itself changes
     LaunchedEffect(book.id, currentPage?.id) {
         undoStack.clear()
         redoStack.clear()
-        if (currentPage == null) {
-            pageBitmap = null
-            currentStrokes = emptyList()
-            return@LaunchedEffect
-        }
-        val imageFile = repository.getPageImageFile(book.id, currentPage)
-        val loadedBmp = decodeScaledBitmap(imageFile, maxDim = 2400)
-        val loadedStrokes = repository.loadPageStrokes(book.id, currentPage)
-        pageBitmap = loadedBmp
-        currentStrokes = loadedStrokes.strokes
     }
 
-    DisposableEffect(pageBitmap) {
-        val bmp = pageBitmap
-        onDispose {
-            if (bmp != null && !bmp.isRecycled) {
-                bmp.recycle()
+    // Preload current, previous, and next page bitmaps & strokes whenever the 3-page window changes
+    LaunchedEffect(book.id, currentPage?.id, prevPage?.id, nextPage?.id) {
+        val windowPages = listOfNotNull(currentPage, nextPage, prevPage)
+        val keepIds = windowPages.map { it.id }.toSet()
+
+        for (page in windowPages) {
+            if (!bitmapCache.containsKey(page.id)) {
+                val imageFile = repository.getPageImageFile(book.id, page)
+                val decoded = decodeScaledBitmap(imageFile, maxDim = 2400)
+                if (decoded != null) {
+                    bitmapCache[page.id] = decoded
+                }
+            }
+            if (!strokesCache.containsKey(page.id)) {
+                strokesCache[page.id] = repository.loadPageStrokes(book.id, page).strokes
             }
         }
+
+        // Evict pages outside the 3-page window
+        val toEvict = bitmapCache.keys.filter { it !in keepIds }
+        for (id in toEvict) {
+            val removed = bitmapCache.remove(id)
+            if (removed != null && !removed.isRecycled) {
+                removed.recycle()
+            }
+        }
+        val strokesToEvict = strokesCache.keys.filter { it !in keepIds }
+        for (id in strokesToEvict) {
+            strokesCache.remove(id)
+        }
     }
 
+    DisposableEffect(book.id) {
+        onDispose {
+            bitmapCache.values.forEach { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            bitmapCache.clear()
+            strokesCache.clear()
+        }
+    }
+
+    val pageBitmap = currentPage?.let { bitmapCache[it.id] }
+    val currentStrokes = currentPage?.let { strokesCache[it.id] }.orEmpty()
+    val prevPageBitmap = prevPage?.let { bitmapCache[it.id] }
+    val prevPageStrokes = prevPage?.let { strokesCache[it.id] }.orEmpty()
+    val nextPageBitmap = nextPage?.let { bitmapCache[it.id] }
+    val nextPageStrokes = nextPage?.let { strokesCache[it.id] }.orEmpty()
+
     fun commitStrokes(newStrokes: List<InkStroke>, pushUndo: Boolean = true) {
+        val page = currentPage ?: return
         if (pushUndo) {
             undoStack.add(currentStrokes)
             if (undoStack.size > 40) undoStack.removeAt(0)
             redoStack.clear()
         }
-        currentStrokes = newStrokes
-        val page = currentPage ?: return
+        strokesCache[page.id] = newStrokes
         scope.launch {
             repository.savePageStrokes(
                 bookId = book.id,
                 page = page,
                 pageStrokes = PageStrokes(pageId = page.id, strokes = newStrokes),
             )
+        }
+    }
+
+    fun requestAnimatedPageTurn(delta: Int) {
+        val next = (safeIndex + delta).coerceIn(0, (book.pages.size - 1).coerceAtLeast(0))
+        if (next == safeIndex) return
+        val view = inkViewRef
+        if (view != null) {
+            view.animatePageTurn(delta)
+        } else {
+            currentPageIndex = next
         }
     }
 
@@ -185,13 +231,20 @@ fun ReaderWriterScreen(
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    InkPageView(ctx)
+                    InkPageView(ctx).also { inkViewRef = it }
                 },
                 update = { view ->
+                    inkViewRef = view
                     if (view.pageBitmap !== pageBitmap) {
                         view.pageBitmap = pageBitmap
                     }
                     view.strokes = currentStrokes
+                    view.prevPageBitmap = prevPageBitmap
+                    view.prevPageStrokes = prevPageStrokes
+                    view.nextPageBitmap = nextPageBitmap
+                    view.nextPageStrokes = nextPageStrokes
+                    view.canGoPrev = safeIndex > 0
+                    view.canGoNext = safeIndex < book.pages.lastIndex
                     view.activeTool = activeTool
                     view.activeColor = activeColor
                     view.activeThickness = activeThickness
@@ -250,7 +303,7 @@ fun ReaderWriterScreen(
                             modifier = Modifier.width(120.dp),
                         )
                         IconButton(
-                            onClick = { if (safeIndex > 0) currentPageIndex = safeIndex - 1 },
+                            onClick = { requestAnimatedPageTurn(-1) },
                             enabled = safeIndex > 0,
                         ) {
                             Icon(
@@ -264,7 +317,7 @@ fun ReaderWriterScreen(
                             style = MaterialTheme.typography.labelLarge,
                         )
                         IconButton(
-                            onClick = { if (safeIndex < book.pages.lastIndex) currentPageIndex = safeIndex + 1 },
+                            onClick = { requestAnimatedPageTurn(1) },
                             enabled = safeIndex < book.pages.lastIndex,
                         ) {
                             Icon(
