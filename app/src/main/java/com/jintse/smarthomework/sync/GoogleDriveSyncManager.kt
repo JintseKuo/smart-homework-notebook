@@ -215,12 +215,6 @@ class GoogleDriveSyncManager(
         var didUpload = false
         var didDownload = false
 
-        val mergedTitle = if (remoteBook != null && remoteBook.updatedAt > localBook.updatedAt) {
-            remoteBook.title
-        } else {
-            localBook.title
-        }
-
         val newer = if (remoteBook != null && remoteBook.updatedAt > localBook.updatedAt) remoteBook else localBook
         val copies = mutableMapOf<String, com.jintse.smarthomework.model.BookPage>()
 
@@ -327,7 +321,7 @@ class GoogleDriveSyncManager(
 
         val mergedBook = Book(
             id = localBook.id,
-            title = mergedTitle,
+            title = newer.title,
             createdAt = minOf(localBook.createdAt, remoteBook?.createdAt ?: localBook.createdAt),
             updatedAt = maxOf(localBook.updatedAt, remoteBook?.updatedAt ?: localBook.updatedAt),
             pages = allPages,

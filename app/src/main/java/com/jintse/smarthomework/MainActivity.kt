@@ -121,9 +121,8 @@ class MainActivity : ComponentActivity() {
                 fun runDriveSync() {
                     val account = driveSyncManager.getSignedInAccount() ?: return
                     if (driveState.isSyncing) return
-                    driveState = driveState.copy(isSyncing = true)
+                    driveState = driveState.copy(isSyncing = true, statusMessage = "正在與 Google Drive 同步...")
                     scope.launch {
-                        driveState = driveState.copy(isSyncing = true, statusMessage = "正在與 Google Drive 同步...")
                         val result = runCatching { driveSyncManager.syncAll(account) }.getOrElse {
                             com.jintse.smarthomework.sync.SyncResult(0, 0, "同步失敗：${it.localizedMessage}")
                         }
@@ -277,21 +276,17 @@ class MainActivity : ComponentActivity() {
 
                 val openedBook = activeBook
                 if (openedBook != null) {
-                    BackHandler {
+                    val closeBook: () -> Unit = {
                         scope.launch {
                             refreshBooks(keepActiveId = null)
                             activeBook = null
                         }
                     }
+                    BackHandler(onBack = closeBook)
                     ReaderWriterScreen(
                         book = openedBook,
                         repository = repository,
-                        onBack = {
-                            scope.launch {
-                                refreshBooks(keepActiveId = null)
-                                activeBook = null
-                            }
-                        },
+                        onBack = closeBook,
                         onAddPages = { launchScanner(openedBook.id) },
                     )
                 } else {

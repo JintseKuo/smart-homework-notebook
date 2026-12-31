@@ -74,33 +74,7 @@ class BookRepository(
     ): Book = withContext(Dispatchers.IO) {
         val now = clock()
         val bookId = UUID.randomUUID().toString()
-        val bookDir = getBookDir(bookId)
-        val pagesDir = File(bookDir, "pages").apply { mkdirs() }
-        val strokesDir = File(bookDir, "strokes").apply { mkdirs() }
-
-        val pages = mutableListOf<BookPage>()
-        pageStreams.forEachIndexed { idx, opener ->
-            val pageId = UUID.randomUUID().toString()
-            val imageName = "$pageId.jpg"
-            val strokesName = "$pageId.json"
-            val targetImage = File(pagesDir, imageName)
-            opener()?.use { input ->
-                targetImage.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-            }
-            if (targetImage.exists() && targetImage.length() > 0L) {
-                val emptyStrokes = PageStrokes(pageId = pageId, updatedAt = now, strokes = emptyList())
-                File(strokesDir, strokesName).writeText(json.encodeToString(emptyStrokes))
-                pages += BookPage(
-                    id = pageId,
-                    index = pages.size,
-                    imageFileName = imageName,
-                    strokesFileName = strokesName,
-                    updatedAt = now,
-                )
-            }
-        }
+        val pages = writePagesFromStreams(bookId, pageStreams, startIndex = 0, now = now)
 
         val book = Book(
             id = bookId,
@@ -119,11 +93,28 @@ class BookRepository(
     ): Book? = withContext(Dispatchers.IO) {
         val existing = getBook(bookId) ?: return@withContext null
         val now = clock()
+        val addedPages = writePagesFromStreams(
+            bookId = bookId,
+            pageStreams = pageStreams,
+            startIndex = existing.pages.size,
+            now = now,
+        )
+        val updated = existing.copy(updatedAt = now, pages = existing.pages + addedPages)
+        saveBook(updated)
+        updated
+    }
+
+    private fun writePagesFromStreams(
+        bookId: String,
+        pageStreams: List<() -> java.io.InputStream?>,
+        startIndex: Int,
+        now: Long,
+    ): List<BookPage> {
         val bookDir = getBookDir(bookId)
         val pagesDir = File(bookDir, "pages").apply { mkdirs() }
         val strokesDir = File(bookDir, "strokes").apply { mkdirs() }
 
-        val updatedPages = existing.pages.toMutableList()
+        val pages = mutableListOf<BookPage>()
         pageStreams.forEach { opener ->
             val pageId = UUID.randomUUID().toString()
             val imageName = "$pageId.jpg"
@@ -137,19 +128,16 @@ class BookRepository(
             if (targetImage.exists() && targetImage.length() > 0L) {
                 val emptyStrokes = PageStrokes(pageId = pageId, updatedAt = now, strokes = emptyList())
                 File(strokesDir, strokesName).writeText(json.encodeToString(emptyStrokes))
-                updatedPages += BookPage(
+                pages += BookPage(
                     id = pageId,
-                    index = updatedPages.size,
+                    index = startIndex + pages.size,
                     imageFileName = imageName,
                     strokesFileName = strokesName,
                     updatedAt = now,
                 )
             }
         }
-
-        val updated = existing.copy(updatedAt = now, pages = updatedPages)
-        saveBook(updated)
-        updated
+        return pages
     }
 
     suspend fun renameBook(bookId: String, newTitle: String): Book? = withContext(Dispatchers.IO) {

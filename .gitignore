@@ -4,4 +4,5 @@
 local.properties
 *.iml
 .DS_Store
+.kotlin/
 google-services.json
