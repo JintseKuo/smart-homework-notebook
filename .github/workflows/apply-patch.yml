@@ -24,12 +24,14 @@ concurrency:
 jobs:
   apply:
     if: github.actor == github.repository_owner
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - name: Check out code
         uses: actions/checkout@v5
         with:
           ref: main
+          fetch-depth: 1
 
       - name: Fetch and apply patch or archive
         shell: bash

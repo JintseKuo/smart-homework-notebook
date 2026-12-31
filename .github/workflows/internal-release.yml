@@ -22,27 +22,21 @@ concurrency:
 
 jobs:
   release:
-    if: github.actor == github.repository_owner
+    if: github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    timeout-minutes: 30
     environment: my-release
     runs-on: ubuntu-latest
     steps:
-      - name: Check branch
-        shell: bash
-        run: |
-          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
-            echo "Release must run on main." >&2
-            exit 1
-          fi
-
       - name: Check out code
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
 
       - name: Set up Java
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
