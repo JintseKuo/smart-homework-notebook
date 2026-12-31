@@ -1,0 +1,270 @@
+diff --git a/.gitignore b/.gitignore
+index 82317bf..b8b9895 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -5,5 +5,4 @@
+ local.properties
+ *.iml
+ .DS_Store
+-.kotlin/
+ google-services.json
+diff --git a/README.md b/README.md
+index 741fb83..1730255 100644
+--- a/README.md
++++ b/README.md
+@@ -68,13 +68,11 @@ app/src/main/java/com/jintse/smarthomework/
+    - 於環境保護審核通過後，手動建置、簽章並透過 Firebase App Distribution 分發測試版本至指定測試群組（預設 `tester-group`）。
+ 
+ ### GCP / Firebase 專案設定
+-- **Project ID**：`smarthomeworknotebook`（對應 `.firebaserc`）
+-- **Project Number**：`669102085243`
++- **Project ID**：於 `.firebaserc` 設定您的 Firebase Project ID
+ - **Android 套件名稱**：`com.smart.homeworknotebook`（`debug` 為 `.debug`）
+-- **Firebase Android App ID**：`1:669102085243:android:44c1465fb673c16a303ede`
+ - **App Distribution 群組**：`tester-group`
+ - **GitHub Secrets / Variables**：
+-  - `FIREBASE_APP_ID`：填入上述 Firebase Android App ID
++  - `FIREBASE_APP_ID`：填入 Firebase Console 取得之 Android App ID（格式 `1:<project-number>:android:<app-hash>`）
+   - `FIREBASE_SERVICE_ACCOUNT_JSON`：填入具備 Firebase App Distribution Admin 權限之 Service Account JSON 金鑰
+   - `FIREBASE_TESTER_GROUPS`（Variable）：`tester-group`
+   - `ANDROID_CERT_SHA256`（Variable）：發布簽章憑證的 SHA-256 指紋
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 85de4f1..d98faa6 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -8,7 +8,7 @@
+         android:required="false" />
+ 
+     <application
+-        android:allowBackup="true"
++        android:allowBackup="false"
+         android:icon="@mipmap/ic_launcher"
+         android:roundIcon="@mipmap/ic_launcher"
+         android:label="@string/app_name"
+diff --git a/app/src/main/java/com/jintse/smarthomework/data/BookRepository.kt b/app/src/main/java/com/jintse/smarthomework/data/BookRepository.kt
+index bcb00a5..a68c229 100644
+--- a/app/src/main/java/com/jintse/smarthomework/data/BookRepository.kt
++++ b/app/src/main/java/com/jintse/smarthomework/data/BookRepository.kt
+@@ -34,13 +34,32 @@ class BookRepository(
+         }
+     }
+ 
+-    fun getBookDir(bookId: String): File = File(rootDir, bookId)
++    fun getBookDir(bookId: String): File = resolveSafeChild(rootDir, bookId)
+ 
+     fun getPageImageFile(bookId: String, page: BookPage): File =
+-        File(File(getBookDir(bookId), "pages"), page.imageFileName)
++        resolveSafeChild(File(getBookDir(bookId), "pages"), page.imageFileName)
+ 
+     fun getPageStrokesFile(bookId: String, page: BookPage): File =
+-        File(File(getBookDir(bookId), "strokes"), page.strokesFileName)
++        resolveSafeChild(File(getBookDir(bookId), "strokes"), page.strokesFileName)
++
++    private fun resolveSafeChild(parent: File, segment: String): File {
++        require(isSafePathSegment(segment)) { "Invalid path segment: $segment" }
++        val child = File(parent, segment)
++        require(child.canonicalFile.parentFile == parent.canonicalFile) {
++            "Path escapes parent directory: $segment"
++        }
++        return child
++    }
++
++    companion object {
++        fun isSafePathSegment(segment: String): Boolean =
++            segment.isNotBlank() &&
++                segment != "." &&
++                segment != ".." &&
++                !segment.contains('/') &&
++                !segment.contains('\') &&
++                !segment.contains('\u0000')
++    }
+ 
+     suspend fun listBooks(): List<Book> = withContext(Dispatchers.IO) {
+         val dirs = rootDir.listFiles { file -> file.isDirectory } ?: return@withContext emptyList()
+diff --git a/app/src/main/java/com/jintse/smarthomework/importer/DocumentImporter.kt b/app/src/main/java/com/jintse/smarthomework/importer/DocumentImporter.kt
+index f0de0e7..55d0221 100644
+--- a/app/src/main/java/com/jintse/smarthomework/importer/DocumentImporter.kt
++++ b/app/src/main/java/com/jintse/smarthomework/importer/DocumentImporter.kt
+@@ -40,7 +40,7 @@ class DocumentImporter(private val context: Context) {
+             runCatching {
+                 val source = File(workDir, "source")
+                 val input = checkNotNull(context.contentResolver.openInputStream(uri))
+-                input.use { stream -> source.outputStream().use { stream.copyTo(it) } }
++                input.use { stream -> copyWithLimit(stream, source, MAX_SOURCE_BYTES) }
+                 val header = ByteArray(5)
+                 val read = source.inputStream().use { it.read(header) }
+                 if (isPdfHeader(header, read)) {
+@@ -61,7 +61,8 @@ class DocumentImporter(private val context: Context) {
+     private fun renderPdf(source: File, workDir: File, pages: MutableList<File>) {
+         ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+             PdfRenderer(fd).use { renderer ->
+-                for (i in 0 until renderer.pageCount) {
++                val pageLimit = minOf(renderer.pageCount, MAX_PDF_PAGES)
++                for (i in 0 until pageLimit) {
+                     renderer.openPage(i).use { page ->
+                         val scale = MAX_DIM.toFloat() / max(page.width, page.height)
+                         val bitmap = Bitmap.createBitmap(
+@@ -120,8 +121,26 @@ class DocumentImporter(private val context: Context) {
+         }
+     }.getOrNull()
+ 
++    private fun copyWithLimit(input: java.io.InputStream, target: File, maxBytes: Long) {
++        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
++        var total = 0L
++        target.outputStream().use { out ->
++            while (true) {
++                val read = input.read(buffer)
++                if (read <= 0) break
++                total += read
++                if (total > maxBytes) {
++                    throw IllegalStateException("檔案超過匯入大小上限（50 MB）")
++                }
++                out.write(buffer, 0, read)
++            }
++        }
++    }
++
+     private companion object {
+         const val MAX_DIM = 2400
++        const val MAX_SOURCE_BYTES = 50L * 1024 * 1024
++        const val MAX_PDF_PAGES = 200
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/jintse/smarthomework/sync/GoogleDriveSyncManager.kt b/app/src/main/java/com/jintse/smarthomework/sync/GoogleDriveSyncManager.kt
+index cd6335d..e4301e3 100644
+--- a/app/src/main/java/com/jintse/smarthomework/sync/GoogleDriveSyncManager.kt
++++ b/app/src/main/java/com/jintse/smarthomework/sync/GoogleDriveSyncManager.kt
+@@ -102,7 +102,7 @@ class GoogleDriveSyncManager(
+ 
+         runCatching {
+             val remoteBookFolders = listFilesInFolder(token, rootFolderId)
+-                .filter { it.mimeType == FOLDER_MIME }
++                .filter { it.mimeType == FOLDER_MIME && BookRepository.isSafePathSegment(it.name) }
+                 .associateBy { it.name }
+ 
+             val localBooks = repository.listBooks().associateBy { it.id }
+@@ -340,8 +340,11 @@ class GoogleDriveSyncManager(
+             .firstOrNull { it.mimeType == FOLDER_MIME && it.name == name }
+         if (existing != null) return existing.id
+ 
+-        val parentPart = if (parentId != null) ""","parents":["$parentId"]""" else ""
+-        val bodyJson = """{"name":"$name","mimeType":"$FOLDER_MIME"$parentPart}"""
++        val bodyJson = if (parentId != null) {
++            json.encodeToString(DriveChildFolderCreateRequest(name = name, mimeType = FOLDER_MIME, parents = listOf(parentId)))
++        } else {
++            json.encodeToString(DriveRootFolderCreateRequest(name = name, mimeType = FOLDER_MIME))
++        }
+         val req = Request.Builder()
+             .url("https://www.googleapis.com/drive/v3/files?fields=id")
+             .addHeader("Authorization", "Bearer $token")
+@@ -356,7 +359,7 @@ class GoogleDriveSyncManager(
+ 
+     private fun listFilesInFolder(token: String, parentId: String?): List<DriveFileItem> {
+         val query = if (parentId != null) {
+-            "'$parentId' in parents and trashed = false"
++            "'${escapeDriveQueryLiteral(parentId)}' in parents and trashed = false"
+         } else {
+             "'root' in parents and trashed = false"
+         }
+@@ -402,7 +405,9 @@ class GoogleDriveSyncManager(
+                 .patch(file.asRequestBody(mimeType.toMediaType()))
+                 .build()
+         } else {
+-            val metadataJson = """{"name":"$fileName","parents":["$parentId"]}"""
++            val metadataJson = json.encodeToString(
++                DriveFileMetadataRequest(name = fileName, parents = listOf(parentId)),
++            )
+             val multipart = MultipartBody.Builder()
+                 .setType("multipart/related".toMediaType())
+                 .addPart(metadataJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+@@ -422,6 +427,25 @@ class GoogleDriveSyncManager(
+         }
+     }
+ 
++    @Serializable
++    private data class DriveRootFolderCreateRequest(
++        val name: String,
++        val mimeType: String,
++    )
++
++    @Serializable
++    private data class DriveChildFolderCreateRequest(
++        val name: String,
++        val mimeType: String,
++        val parents: List<String>,
++    )
++
++    @Serializable
++    private data class DriveFileMetadataRequest(
++        val name: String,
++        val parents: List<String>,
++    )
++
+     @Serializable
+     private data class DriveIdResponse(val id: String)
+ 
+@@ -450,3 +474,7 @@ internal fun isConflict(base: Long?, local: PageStrokes, remote: PageStrokes): B
+     if (base == null) return local.strokes.isNotEmpty() && remote.strokes.isNotEmpty()
+     return local.updatedAt != base && remote.updatedAt != base
+ }
++
++/** Escapes backslashes and single quotes for Google Drive API v3 query string literals. */
++internal fun escapeDriveQueryLiteral(value: String): String =
++    value.replace("\\", "\\\\").replace("'", "\\'")
+diff --git a/app/src/test/java/com/jintse/smarthomework/SecurityHardeningTest.kt b/app/src/test/java/com/jintse/smarthomework/SecurityHardeningTest.kt
+new file mode 100644
+index 0000000..3e11ab3
+--- /dev/null
++++ b/app/src/test/java/com/jintse/smarthomework/SecurityHardeningTest.kt
+@@ -0,0 +1,50 @@
++package com.jintse.smarthomework
++
++import com.jintse.smarthomework.data.BookRepository
++import com.jintse.smarthomework.model.BookPage
++import com.jintse.smarthomework.sync.escapeDriveQueryLiteral
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertThrows
++import org.junit.Assert.assertTrue
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TemporaryFolder
++
++class SecurityHardeningTest {
++
++    @get:Rule
++    val tempFolder = TemporaryFolder()
++
++    @Test
++    fun bookRepository_rejectsPathTraversalSegments() {
++        assertTrue(BookRepository.isSafePathSegment("book-123_abc.json"))
++        assertFalse(BookRepository.isSafePathSegment(""))
++        assertFalse(BookRepository.isSafePathSegment(".."))
++        assertFalse(BookRepository.isSafePathSegment("."))
++        assertFalse(BookRepository.isSafePathSegment("../outside"))
++        assertFalse(BookRepository.isSafePathSegment("a/b"))
++        assertFalse(BookRepository.isSafePathSegment("a\\b"))
++
++        val repo = BookRepository(tempFolder.newFolder("books"))
++        assertThrows(IllegalArgumentException::class.java) {
++            repo.getBookDir("../evil")
++        }
++
++        val badPage = BookPage(
++            id = "p1",
++            index = 0,
++            imageFileName = "../../escape.jpg",
++            strokesFileName = "p1.json",
++        )
++        assertThrows(IllegalArgumentException::class.java) {
++            repo.getPageImageFile("valid-book", badPage)
++        }
++    }
++
++    @Test
++    fun escapeDriveQueryLiteral_escapesQuotesAndBackslashes() {
++        assertEquals("abc123", escapeDriveQueryLiteral("abc123"))
++        assertEquals("a\\'b\\\\c", escapeDriveQueryLiteral("a'b\\c"))
++    }
++}
