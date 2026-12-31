@@ -34,13 +34,32 @@ class BookRepository(
         }
     }
 
-    fun getBookDir(bookId: String): File = File(rootDir, bookId)
+    fun getBookDir(bookId: String): File = resolveSafeChild(rootDir, bookId)
 
     fun getPageImageFile(bookId: String, page: BookPage): File =
-        File(File(getBookDir(bookId), "pages"), page.imageFileName)
+        resolveSafeChild(File(getBookDir(bookId), "pages"), page.imageFileName)
 
     fun getPageStrokesFile(bookId: String, page: BookPage): File =
-        File(File(getBookDir(bookId), "strokes"), page.strokesFileName)
+        resolveSafeChild(File(getBookDir(bookId), "strokes"), page.strokesFileName)
+
+    private fun resolveSafeChild(parent: File, segment: String): File {
+        require(isSafePathSegment(segment)) { "Invalid path segment: $segment" }
+        val child = File(parent, segment)
+        require(child.canonicalFile.parentFile == parent.canonicalFile) {
+            "Path escapes parent directory: $segment"
+        }
+        return child
+    }
+
+    companion object {
+        fun isSafePathSegment(segment: String): Boolean =
+            segment.isNotBlank() &&
+                segment != "." &&
+                segment != ".." &&
+                !segment.contains('/') &&
+                !segment.contains('\\') &&
+                !segment.contains('\u0000')
+    }
 
     suspend fun listBooks(): List<Book> = withContext(Dispatchers.IO) {
         val dirs = rootDir.listFiles { file -> file.isDirectory } ?: return@withContext emptyList()

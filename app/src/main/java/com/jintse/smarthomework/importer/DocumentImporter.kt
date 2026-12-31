@@ -40,7 +40,7 @@ class DocumentImporter(private val context: Context) {
             runCatching {
                 val source = File(workDir, "source")
                 val input = checkNotNull(context.contentResolver.openInputStream(uri))
-                input.use { stream -> source.outputStream().use { stream.copyTo(it) } }
+                input.use { stream -> copyWithLimit(stream, source, MAX_SOURCE_BYTES) }
                 val header = ByteArray(5)
                 val read = source.inputStream().use { it.read(header) }
                 if (isPdfHeader(header, read)) {
@@ -61,7 +61,8 @@ class DocumentImporter(private val context: Context) {
     private fun renderPdf(source: File, workDir: File, pages: MutableList<File>) {
         ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
             PdfRenderer(fd).use { renderer ->
-                for (i in 0 until renderer.pageCount) {
+                val pageLimit = minOf(renderer.pageCount, MAX_PDF_PAGES)
+                for (i in 0 until pageLimit) {
                     renderer.openPage(i).use { page ->
                         val scale = MAX_DIM.toFloat() / max(page.width, page.height)
                         val bitmap = Bitmap.createBitmap(
@@ -120,8 +121,26 @@ class DocumentImporter(private val context: Context) {
         }
     }.getOrNull()
 
+    private fun copyWithLimit(input: java.io.InputStream, target: File, maxBytes: Long) {
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var total = 0L
+        target.outputStream().use { out ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw IllegalStateException("檔案超過匯入大小上限（50 MB）")
+                }
+                out.write(buffer, 0, read)
+            }
+        }
+    }
+
     private companion object {
         const val MAX_DIM = 2400
+        const val MAX_SOURCE_BYTES = 50L * 1024 * 1024
+        const val MAX_PDF_PAGES = 200
     }
 }
 

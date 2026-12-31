@@ -68,13 +68,11 @@ app/src/main/java/com/jintse/smarthomework/
    - 於環境保護審核通過後，手動建置、簽章並透過 Firebase App Distribution 分發測試版本至指定測試群組（預設 `tester-group`）。
 
 ### GCP / Firebase 專案設定
-- **Project ID**：`smarthomeworknotebook`（對應 `.firebaserc`）
-- **Project Number**：`669102085243`
+- **Project ID**：於 `.firebaserc` 設定您的 Firebase Project ID
 - **Android 套件名稱**：`com.smart.homeworknotebook`（`debug` 為 `.debug`）
-- **Firebase Android App ID**：`1:669102085243:android:44c1465fb673c16a303ede`
 - **App Distribution 群組**：`tester-group`
 - **GitHub Secrets / Variables**：
-  - `FIREBASE_APP_ID`：填入上述 Firebase Android App ID
+  - `FIREBASE_APP_ID`：填入 Firebase Console 取得之 Android App ID（格式 `1:<project-number>:android:<app-hash>`）
   - `FIREBASE_SERVICE_ACCOUNT_JSON`：填入具備 Firebase App Distribution Admin 權限之 Service Account JSON 金鑰
   - `FIREBASE_TESTER_GROUPS`（Variable）：`tester-group`
   - `ANDROID_CERT_SHA256`（Variable）：發布簽章憑證的 SHA-256 指紋
