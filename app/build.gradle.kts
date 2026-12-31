@@ -17,9 +17,8 @@ android {
         applicationId = "com.smart.homeworknotebook"
         minSdk = 31
         targetSdk = 35
-        // Same scheme as KidsApp-Android: internal releases get a
-        // timestamp versionCode and a date-based versionName
-        // (e.g. 2026.12.15.1) from the Internal Release workflow;
+        // Internal releases get a timestamp versionCode and a date-based
+        // versionName (e.g. 2026.12.15.1) from the Internal Release workflow;
         // local builds use today's Taipei date with .1.
         val internalVersion = System.getenv("INTERNAL_VERSION_CODE")
         versionCode = internalVersion?.toInt() ?: 1

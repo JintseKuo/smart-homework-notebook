@@ -36,8 +36,7 @@ jobs:
       - name: Install Android build tools
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
-      # This repo has no Gradle wrapper yet, so CI provides Gradle
-      # directly (same 8.9 as KidsApp-Android's wrapper).
+      # This repo has no Gradle wrapper yet, so CI provides Gradle 8.9 directly.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

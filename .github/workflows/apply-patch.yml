@@ -96,6 +96,13 @@ jobs:
           fi
           rm -f -- "$work_file"
 
+          if git status --porcelain | awk '{print $2}' | grep -qE '^\.github/workflows/'; then
+            echo "Refusing patch: modifying .github/workflows/ is not allowed." >&2
+            git checkout -- .
+            git clean -fd
+            exit 1
+          fi
+
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
