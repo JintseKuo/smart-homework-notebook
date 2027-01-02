@@ -59,6 +59,25 @@ class BookRepository(
                 !segment.contains('/') &&
                 !segment.contains('\\') &&
                 !segment.contains('\u0000')
+
+        fun writeFileAtomically(target: File, bytes: ByteArray) {
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, ".${target.name}.${UUID.randomUUID()}.tmp")
+            try {
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(target)) {
+                    target.writeBytes(bytes)
+                    tmp.delete()
+                }
+            } catch (t: Throwable) {
+                tmp.delete()
+                throw t
+            }
+        }
+
+        fun writeTextAtomically(target: File, text: String) {
+            writeFileAtomically(target, text.toByteArray(Charsets.UTF_8))
+        }
     }
 
     suspend fun listBooks(): List<Book> = withContext(Dispatchers.IO) {
@@ -84,7 +103,7 @@ class BookRepository(
         File(bookDir, "pages").mkdirs()
         File(bookDir, "strokes").mkdirs()
         val metaFile = File(bookDir, "book.json")
-        metaFile.writeText(json.encodeToString(book))
+        writeTextAtomically(metaFile, json.encodeToString(book))
     }
 
     suspend fun createBookFromStreams(
@@ -146,7 +165,7 @@ class BookRepository(
             }
             if (targetImage.exists() && targetImage.length() > 0L) {
                 val emptyStrokes = PageStrokes(pageId = pageId, updatedAt = now, strokes = emptyList())
-                File(strokesDir, strokesName).writeText(json.encodeToString(emptyStrokes))
+                writeTextAtomically(File(strokesDir, strokesName), json.encodeToString(emptyStrokes))
                 pages += BookPage(
                     id = pageId,
                     index = startIndex + pages.size,
@@ -213,8 +232,7 @@ class BookRepository(
         val now = clock()
         val stamped = pageStrokes.copy(pageId = page.id, updatedAt = now)
         val file = getPageStrokesFile(bookId, page)
-        file.parentFile?.mkdirs()
-        file.writeText(json.encodeToString(stamped))
+        writeTextAtomically(file, json.encodeToString(stamped))
 
         val book = getBook(bookId)
         if (book != null) {
