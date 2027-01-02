@@ -39,6 +39,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : ComponentActivity() {
 
@@ -91,6 +92,8 @@ class MainActivity : ComponentActivity() {
                 val scope = rememberCoroutineScope()
                 var books by remember { mutableStateOf<List<Book>>(emptyList()) }
                 var activeBook by remember { mutableStateOf<Book?>(null) }
+                val activeBookIdRef = remember { AtomicReference<String?>(null) }
+                var syncPending by remember { mutableStateOf(false) }
 
                 // Pending scanned URIs waiting for a book title
                 var pendingNewBookUris by remember { mutableStateOf<List<Uri>?>(null) }
@@ -120,19 +123,34 @@ class MainActivity : ComponentActivity() {
 
                 fun runDriveSync() {
                     val account = driveSyncManager.getSignedInAccount() ?: return
-                    if (driveState.isSyncing) return
+                    if (driveState.isSyncing) {
+                        syncPending = true
+                        return
+                    }
                     driveState = driveState.copy(isSyncing = true, statusMessage = "正在與 Google Drive 同步...")
                     scope.launch {
-                        val result = runCatching { driveSyncManager.syncAll(account) }.getOrElse {
-                            com.jintse.smarthomework.sync.SyncResult(0, 0, "同步失敗：${it.localizedMessage}")
+                        var finalMessage = driveState.statusMessage
+                        try {
+                            val result = runCatching {
+                                driveSyncManager.syncAll(account) { bookId ->
+                                    activeBookIdRef.get() == bookId
+                                }
+                            }.getOrElse {
+                                com.jintse.smarthomework.sync.SyncResult(0, 0, "同步失敗：${it.localizedMessage}")
+                            }
+                            refreshBooks()
+                            finalMessage = if (result.error != null) {
+                                result.error
+                            } else {
+                                "同步完成：上傳 ${result.uploaded} 本、下載 ${result.downloaded} 本"
+                            }
+                        } finally {
+                            driveState = driveState.copy(isSyncing = false, statusMessage = finalMessage)
+                            if (syncPending && activeBook == null) {
+                                syncPending = false
+                                runDriveSync()
+                            }
                         }
-                        refreshBooks()
-                        val msg = if (result.error != null) {
-                            result.error
-                        } else {
-                            "同步完成：上傳 ${result.uploaded} 本、下載 ${result.downloaded} 本"
-                        }
-                        driveState = driveState.copy(isSyncing = false, statusMessage = msg)
                     }
                 }
 
@@ -278,6 +296,7 @@ class MainActivity : ComponentActivity() {
                 if (openedBook != null) {
                     val closeBook: () -> Unit = {
                         scope.launch {
+                            activeBookIdRef.set(null)
                             refreshBooks(keepActiveId = null)
                             activeBook = null
                         }
@@ -295,7 +314,8 @@ class MainActivity : ComponentActivity() {
                         repository = repository,
                         driveState = driveState,
                         onOpenBook = { book ->
-                            if (driveState.isSyncing) toast("同步中，請稍候") else activeBook = book
+                            activeBookIdRef.set(book.id)
+                            activeBook = book
                         },
                         onSetCategory = { book, category ->
                             scope.launch {
@@ -380,6 +400,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                         val created = repository.createBookFromStreams(titleText, streams)
                                         workDir?.deleteRecursively()
+                                        activeBookIdRef.set(created.id)
                                         refreshBooks(keepActiveId = created.id)
                                     }
                                 },

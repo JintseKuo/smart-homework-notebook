@@ -87,7 +87,10 @@ class GoogleDriveSyncManager(
         }
     }
 
-    suspend fun syncAll(account: GoogleSignInAccount): SyncResult = withContext(Dispatchers.IO) {
+    suspend fun syncAll(
+        account: GoogleSignInAccount,
+        isBookActive: (String) -> Boolean = { false },
+    ): SyncResult = withContext(Dispatchers.IO) {
         val androidAccount = account.account
             ?: return@withContext SyncResult(uploaded = 0, downloaded = 0, error = "找不到 Google 帳號資訊")
 
@@ -112,6 +115,7 @@ class GoogleDriveSyncManager(
             var downloadedCount = 0
 
             for (bookId in allBookIds) {
+                if (isBookActive(bookId)) continue
                 val localBook = localBooks[bookId]
                 val remoteFolder = remoteBookFolders[bookId]
 
@@ -134,7 +138,7 @@ class GoogleDriveSyncManager(
                     }
                 } else if (localBook != null && remoteFolder != null) {
                     // Both exist -> sync pages & strokes by timestamp
-                    val (up, down) = syncExistingBook(token, localBook, remoteFolder.id)
+                    val (up, down) = syncExistingBook(token, localBook, remoteFolder.id, isBookActive)
                     if (up) uploadedCount++
                     if (down) downloadedCount++
                 }
@@ -183,21 +187,22 @@ class GoogleDriveSyncManager(
         val bookDir = repository.getBookDir(bookId).apply { mkdirs() }
         File(bookDir, "pages").mkdirs()
         File(bookDir, "strokes").mkdirs()
-        File(bookDir, "book.json").writeBytes(metaBytes)
 
         for (page in remoteBook.pages) {
             remoteFiles[page.imageFileName]?.let { imgEntry ->
                 downloadFileBytes(token, imgEntry.id)?.let { bytes ->
-                    repository.getPageImageFile(bookId, page).writeBytes(bytes)
+                    BookRepository.writeFileAtomically(repository.getPageImageFile(bookId, page), bytes)
                 }
             }
             val remoteStrokeName = "${page.id}.strokes.json"
             remoteFiles[remoteStrokeName]?.let { strokeEntry ->
                 downloadFileBytes(token, strokeEntry.id)?.let { bytes ->
-                    repository.getPageStrokesFile(bookId, page).writeBytes(bytes)
+                    BookRepository.writeFileAtomically(repository.getPageStrokesFile(bookId, page), bytes)
                 }
             }
         }
+        // Write book.json last so books are only visible once all page assets are on disk.
+        BookRepository.writeFileAtomically(File(bookDir, "book.json"), metaBytes)
         return true
     }
 
@@ -205,6 +210,7 @@ class GoogleDriveSyncManager(
         token: String,
         localBook: Book,
         folderId: String,
+        isBookActive: (String) -> Boolean = { false },
     ): Pair<Boolean, Boolean> {
         val remoteFiles = listFilesInFolder(token, folderId).associateBy { it.name }
         val remoteMetaBytes = remoteFiles["book.json"]?.let { downloadFileBytes(token, it.id) }
@@ -222,18 +228,20 @@ class GoogleDriveSyncManager(
         val remotePagesMap = remoteBook?.pages?.associateBy { it.id }.orEmpty()
         val allPageIds = (localPagesMap.keys + remotePagesMap.keys).toList()
 
-        val mergedPages = allPageIds.mapIndexedNotNull { idx, pageId ->
+        val mergedPages = mutableListOf<com.jintse.smarthomework.model.BookPage>()
+        for ((idx, pageId) in allPageIds.withIndex()) {
+            if (isBookActive(localBook.id)) return didUpload to didDownload
             val lp = localPagesMap[pageId]
             val rp = remotePagesMap[pageId]
-            val basePage = (lp ?: rp)?.copy(index = idx) ?: return@mapIndexedNotNull null
+            val basePage = (lp ?: rp)?.copy(index = idx) ?: continue
 
             // Ensure page image exists both locally and remotely
             val localImg = repository.getPageImageFile(localBook.id, basePage)
             val remoteImg = remoteFiles[basePage.imageFileName]
             if (!localImg.exists() && remoteImg != null) {
                 downloadFileBytes(token, remoteImg.id)?.let {
-                    localImg.parentFile?.mkdirs()
-                    localImg.writeBytes(it)
+                    if (isBookActive(localBook.id)) return didUpload to didDownload
+                    BookRepository.writeFileAtomically(localImg, it)
                     didDownload = true
                 }
             } else if (localImg.exists() && remoteImg == null) {
@@ -251,8 +259,13 @@ class GoogleDriveSyncManager(
                 }
             }
 
+            if (isBookActive(localBook.id)) return didUpload to didDownload
+
             // Download failed: leave both sides untouched and retry next time.
-            if (remoteStrokeEntry != null && remoteStrokes == null) return@mapIndexedNotNull basePage
+            if (remoteStrokeEntry != null && remoteStrokes == null) {
+                mergedPages += basePage
+                continue
+            }
 
             val key = "${localBook.id}/${basePage.id}"
             val base = if (synced.contains(key)) synced.getLong(key, 0L) else null
@@ -272,8 +285,10 @@ class GoogleDriveSyncManager(
                 val copyImg = repository.getPageImageFile(localBook.id, copy)
                 localImg.copyTo(copyImg, overwrite = true)
                 val copyStrokes = repository.getPageStrokesFile(localBook.id, copy)
-                copyStrokes.parentFile?.mkdirs()
-                copyStrokes.writeText(json.encodeToString(remoteStrokes.copy(pageId = newId)))
+                BookRepository.writeTextAtomically(
+                    copyStrokes,
+                    json.encodeToString(remoteStrokes.copy(pageId = newId)),
+                )
                 uploadOrUpdateFile(token, folderId, copy.imageFileName, "image/jpeg", copyImg, null)
                 if (uploadOrUpdateFile(token, folderId, "$newId.strokes.json", "application/json", copyStrokes, null)) {
                     markSynced(localBook.id, newId, remoteStrokes.updatedAt)
@@ -288,13 +303,14 @@ class GoogleDriveSyncManager(
                     (remoteStrokes.updatedAt != base && remoteStrokes.updatedAt > localStrokes.updatedAt))
 
             if (takeRemote && remoteStrokes != null) {
-                repository.getPageStrokesFile(localBook.id, basePage).apply {
-                    parentFile?.mkdirs()
-                    writeText(json.encodeToString(remoteStrokes))
-                }
+                if (isBookActive(localBook.id)) return didUpload to didDownload
+                BookRepository.writeTextAtomically(
+                    repository.getPageStrokesFile(localBook.id, basePage),
+                    json.encodeToString(remoteStrokes),
+                )
                 markSynced(localBook.id, basePage.id, remoteStrokes.updatedAt)
                 didDownload = true
-                basePage.copy(updatedAt = remoteStrokes.updatedAt)
+                mergedPages += basePage.copy(updatedAt = remoteStrokes.updatedAt)
             } else {
                 val strokesFile = repository.getPageStrokesFile(localBook.id, basePage)
                 if (remoteStrokes?.updatedAt == localStrokes.updatedAt) {
@@ -312,9 +328,11 @@ class GoogleDriveSyncManager(
                     markSynced(localBook.id, basePage.id, localStrokes.updatedAt)
                     didUpload = true
                 }
-                basePage.copy(updatedAt = localStrokes.updatedAt)
+                mergedPages += basePage.copy(updatedAt = localStrokes.updatedAt)
             }
         }
+        if (isBookActive(localBook.id)) return didUpload to didDownload
+
         val allPages = mergedPages
             .flatMap { listOfNotNull(it, copies[it.id]) }
             .mapIndexed { i, page -> page.copy(index = i) }
