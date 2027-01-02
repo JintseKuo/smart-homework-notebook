@@ -90,6 +90,7 @@ jobs:
             exit 1
           fi
           project_number="${BASH_REMATCH[1]}"
+          echo "::add-mask::$project_number"
           version="$(date -u +%s)"
           if (( version <= 0 || version > 2100000000 )); then
             echo "Generated version is outside the supported range." >&2
@@ -112,7 +113,12 @@ jobs:
               echo "No Firebase releases found yet (HTTP 404); starting from first release."
               break
             elif (( http_code >= 400 )); then
-              echo "Failed to list Firebase releases (HTTP $http_code): $response" >&2
+              err_msg="$(jq -r '.error.message // empty' <<< "$response" 2>/dev/null || true)"
+              if [[ -n "$err_msg" ]]; then
+                echo "Failed to list Firebase releases (HTTP $http_code): $err_msg" >&2
+              else
+                echo "Failed to list Firebase releases (HTTP $http_code)." >&2
+              fi
               exit 1
             fi
             jq -e 'all(.releases[]?; (.buildVersion | (type == "string" and test("^[0-9]{1,10}$"))))' \
@@ -215,6 +221,7 @@ jobs:
             exit 1
           fi
           project_number="${BASH_REMATCH[1]}"
+          echo "::add-mask::$project_number"
           parent="projects/$project_number/apps/$FIREBASE_APP_ID"
           token="$(gcloud auth print-access-token)"
           page=""
@@ -232,7 +239,12 @@ jobs:
               echo "No Firebase releases found yet (HTTP 404); nothing to delete."
               break
             elif (( http_code >= 400 )); then
-              echo "Failed to list Firebase releases (HTTP $http_code): $response" >&2
+              err_msg="$(jq -r '.error.message // empty' <<< "$response" 2>/dev/null || true)"
+              if [[ -n "$err_msg" ]]; then
+                echo "Failed to list Firebase releases (HTTP $http_code): $err_msg" >&2
+              else
+                echo "Failed to list Firebase releases (HTTP $http_code)." >&2
+              fi
               exit 1
             fi
             jq -e --arg prefix "$parent/releases/" \
